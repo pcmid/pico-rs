@@ -1,0 +1,382 @@
+#version 450
+
+// 洁净室单一 Compute Dispatch 帧预处理着色器：
+// 每线程处理一个 2x2 像素宏块，一次完成：
+// - 源区域裁剪 / 双目 SBS 左右拼接（mode=1）或单画面直通（mode=0）
+// - 可选 VR 单眼 ET-AADT 31x31 网格正向非线性预压缩（flags bit 4）与硬件 Mipmap 三线性单次采样（textureLod）
+// - 任意目标分辨率硬件双线性缩放（sampler2D）
+// - 编码表面对齐区域纯黑填充（coded_width x coded_height 内超出 dst_width x dst_height 部分直接写黑，免除额外清零遍）
+// - RGBA/BGRA（含可选线性->sRGB OETF 与 R/B 交换）到 BT.709 Limited / Full Range NV12 (8-bit) / P010 (10-bit MSB 对齐) 色彩转换
+//
+// 通过编译宏 OUT_P010 区分输出格式：
+// - OUT_P010 == 0 -> NV12 (Y: r8, UV: rg8)
+// - OUT_P010 == 1 -> P010 (Y: r16, UV: rg16，10-bit 值左移 6 位高位对齐写入 16-bit word)
+//
+// 可复现编译与校验命令（在 crates/pico-agent/src/shaders 目录下执行）：
+//   glslc --target-env=vulkan1.0 -fshader-stage=compute -DOUT_P010=0 frame_preprocess.comp -o frame_preprocess_nv12.spv
+//   glslc --target-env=vulkan1.0 -fshader-stage=compute -DOUT_P010=1 frame_preprocess.comp -o frame_preprocess_p010.spv
+//   spirv-val --target-env vulkan1.0 frame_preprocess_nv12.spv
+//   spirv-val --target-env vulkan1.0 frame_preprocess_p010.spv
+
+#ifndef OUT_P010
+#define OUT_P010 0
+#endif
+
+layout(local_size_x = 16, local_size_y = 16, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) uniform sampler2D src_tex_0;
+layout(set = 0, binding = 1) uniform sampler2D src_tex_1;
+
+#if OUT_P010
+layout(set = 0, binding = 2, r16) writeonly uniform image2D dst_y;
+layout(set = 0, binding = 3, rg16) writeonly uniform image2D dst_uv;
+#else
+layout(set = 0, binding = 2, r8) writeonly uniform image2D dst_y;
+layout(set = 0, binding = 3, rg8) writeonly uniform image2D dst_uv;
+#endif
+
+layout(push_constant) uniform PreprocessPush {
+    vec4 src0_rect;    // (u0, v0, du, dv) 归一化源采样矩形（单画面或左眼）
+    vec4 src1_rect;    // (u0, v0, du, dv) 归一化源采样矩形（右眼，仅 mode == 1 使用）
+    uint dst_width;    // 有效画面可见宽度
+    uint dst_height;   // 有效画面可见高度
+    uint mode;         // 0 = 单画面裁剪缩放；1 = 双目 SBS 左右拼接缩放
+    uint flags;        // bit 0: src_is_srgb；bit 1: swap_rb；bit 2: flip_y；bit 3: full_range；bit 4: enable_et_aadt；bit 5: et_aadt_large
+    uint coded_width;  // 编码输出表面总宽度（>= dst_width）
+    uint coded_height; // 编码输出表面总高度（>= dst_height，对齐余量直接写纯黑）
+    float warp_u;      // ET-AADT 第一级 u 空间注视中心水平坐标 g_u in [0.1875, 0.8125]
+    float warp_v;      // ET-AADT 第一级 u 空间注视中心垂直坐标 g_v in [0.1875, 0.8125]
+} pc;
+
+vec3 linear_to_srgb(vec3 c) {
+    vec3 clamped = clamp(c, 0.0, 1.0);
+    vec3 lo = clamped * 12.92;
+    vec3 hi = 1.055 * pow(clamped, vec3(1.0 / 2.4)) - 0.055;
+    return mix(lo, hi, greaterThan(clamped, vec3(0.0031308)));
+}
+
+vec3 postprocess_sampled_rgb(vec3 rgb) {
+    if ((pc.flags & 2u) != 0u) {
+        rgb = rgb.bgr;
+    }
+    if ((pc.flags & 1u) != 0u) {
+        rgb = linear_to_srgb(rgb);
+    }
+    return clamp(rgb, 0.0, 1.0);
+}
+
+// 头显 31x31 展开网格单轴节点位置（32 等分去掉第 1 与第 31 条内部细分线，共 31 个顶点 0..30）。
+float aadt_grid_coord(int idx) {
+    if (idx <= 0) {
+        return 0.0;
+    }
+    if (idx >= 30) {
+        return 1.0;
+    }
+    return float(idx + 1) * (1.0 / 32.0);
+}
+
+// 头显第一级对称边缘二次/中心线性映射：s in [0, 1] -> u in [0, 1]。
+float aadt_base_curve(float s) {
+    if (s < 0.25) {
+        return 2.0 * s * s;
+    }
+    if (s > 0.75) {
+        float d = 1.0 - s;
+        return 1.0 - 2.0 * d * d;
+    }
+    return 0.125 + 1.5 * (s - 0.25);
+}
+
+// 头显第二级围绕注视中心 g +/- 3/16 的三段折线映射：u in [0, 1] -> coded_uv in [0, 1]。
+float aadt_gaze_curve(float u, float g, bool large_tier) {
+    float lo_edge = g - 0.1875;
+    float hi_edge = g + 0.1875;
+    if (large_tier) {
+        if (u < lo_edge) {
+            return 0.64 * u;
+        }
+        if (u < hi_edge) {
+            return 0.64 * lo_edge + 1.6 * (u - lo_edge);
+        }
+        return 0.64 * lo_edge + 0.6 + 0.64 * (u - hi_edge);
+    } else {
+        if (u < lo_edge) {
+            return 0.8 * u;
+        }
+        if (u < hi_edge) {
+            return 0.8 * lo_edge + (4.0 / 3.0) * (u - lo_edge);
+        }
+        return 0.8 * lo_edge + 0.5 + 0.8 * (u - hi_edge);
+    }
+}
+
+float aadt_mesh_vertex_uv(int idx, float g, bool large_tier) {
+    return aadt_gaze_curve(aadt_base_curve(aadt_grid_coord(idx)), g, large_tier);
+}
+
+// 头显第二级三段折线闭式解析求逆：coded_uv in [0, 1] -> u in [0, 1]（无循环）。
+float invert_aadt_gaze_curve(float w, float g, bool large_tier) {
+    float lo_edge = g - 0.1875;
+    float hi_edge = g + 0.1875;
+    if (large_tier) {
+        float w_lo = 0.64 * lo_edge;
+        float w_hi = w_lo + 0.6;
+        if (w < w_lo) {
+            return w * (1.0 / 0.64);
+        }
+        if (w < w_hi) {
+            return lo_edge + (w - w_lo) * (1.0 / 1.6);
+        }
+        return hi_edge + (w - w_hi) * (1.0 / 0.64);
+    } else {
+        float w_lo = 0.8 * lo_edge;
+        float w_hi = w_lo + 0.5;
+        if (w < w_lo) {
+            return w * 1.25;
+        }
+        if (w < w_hi) {
+            return lo_edge + (w - w_lo) * 0.75;
+        }
+        return hi_edge + (w - w_hi) * 1.25;
+    }
+}
+
+// 头显第一级对称边缘二次/中心线性闭式解析求逆：u in [0, 1] -> s_cont in [0, 1]（无循环）。
+float invert_aadt_base_curve(float u) {
+    float uc = clamp(u, 0.0, 1.0);
+    if (uc < 0.125) {
+        return sqrt(0.5 * uc);
+    }
+    if (uc > 0.875) {
+        return 1.0 - sqrt(0.5 * (1.0 - uc));
+    }
+    return 0.25 + (uc - 0.125) * (2.0 / 3.0);
+}
+
+// 对头显 31 顶点单调递增分段线性展开曲线执行 O(1) 无循环闭式解析求逆：coded_norm -> screen_s in [0, 1]。
+// 由于连续映射在全部 31 个网格顶点上与分段线性网格严格重合且单调递增，闭式解析逆 s_cont 必然落入包含 coded_norm 的同一网格段。
+float invert_aadt_mesh_1d(float coded_norm, float g, bool large_tier) {
+    if (coded_norm <= 0.0) {
+        return 0.0;
+    }
+    if (coded_norm >= 1.0) {
+        return 1.0;
+    }
+    float u_cont = invert_aadt_gaze_curve(coded_norm, g, large_tier);
+    float s_cont = invert_aadt_base_curve(u_cont);
+    int lo = (s_cont < 0.0625)
+        ? 0
+        : ((s_cont >= 0.9375) ? 29 : clamp(int(floor(s_cont * 32.0)) - 1, 1, 28));
+    float w_lo = aadt_mesh_vertex_uv(lo, g, large_tier);
+    float w_hi = aadt_mesh_vertex_uv(lo + 1, g, large_tier);
+    if (coded_norm < w_lo && lo > 0) {
+        lo -= 1;
+        w_hi = w_lo;
+        w_lo = aadt_mesh_vertex_uv(lo, g, large_tier);
+    } else if (coded_norm > w_hi && lo < 29) {
+        lo += 1;
+        w_lo = w_hi;
+        w_hi = aadt_mesh_vertex_uv(lo + 1, g, large_tier);
+    }
+    float s_lo = aadt_grid_coord(lo);
+    float s_hi = aadt_grid_coord(lo + 1);
+    float frac = (coded_norm - w_lo) / max(w_hi - w_lo, 1e-6);
+    return clamp(mix(s_lo, s_hi, frac), 0.0, 1.0);
+}
+
+vec3 fetch_src0_screen_uv_lod(float sx, float sy, float lod) {
+    float fy = ((pc.flags & 4u) != 0u) ? (1.0 - sy) : sy;
+    vec2 uv = pc.src0_rect.xy + clamp(vec2(sx, fy), vec2(0.0), vec2(1.0)) * pc.src0_rect.zw;
+    return textureLod(src_tex_0, uv, lod).rgb;
+}
+
+vec3 sample_aadt_pixel(
+    float sx_center,
+    float sy_center,
+    float span_x_px,
+    float span_y_px
+) {
+    float max_span = max(span_x_px, span_y_px);
+    float max_lod = max(float(textureQueryLevels(src_tex_0) - 1), 0.0);
+    float lod = clamp(log2(max(max_span, 1.0)), 0.0, max_lod);
+    vec3 rgb = fetch_src0_screen_uv_lod(sx_center, sy_center, lod);
+    return postprocess_sampled_rgb(rgb);
+}
+
+vec3 sample_rgb_at_pixel(uint px, uint py) {
+    vec3 rgb;
+    float half_w = float(pc.dst_width) * 0.5;
+    float fy = (float(py) + 0.5) / float(pc.dst_height);
+    if ((pc.flags & 4u) != 0u) {
+        fy = 1.0 - fy;
+    }
+
+    if (pc.mode == 1u) {
+        if (float(px) < half_w) {
+            float fx = (float(px) + 0.5) / half_w;
+            vec2 uv = pc.src0_rect.xy + vec2(fx, fy) * pc.src0_rect.zw;
+            rgb = texture(src_tex_0, uv).rgb;
+        } else {
+            float fx = (float(px) - half_w + 0.5) / half_w;
+            vec2 uv = pc.src1_rect.xy + vec2(fx, fy) * pc.src1_rect.zw;
+            rgb = texture(src_tex_1, uv).rgb;
+        }
+    } else {
+        float fx = (float(px) + 0.5) / float(pc.dst_width);
+        vec2 uv = pc.src0_rect.xy + vec2(fx, fy) * pc.src0_rect.zw;
+        rgb = texture(src_tex_0, uv).rgb;
+    }
+
+    return postprocess_sampled_rgb(rgb);
+}
+
+// ITU-R BT.709: 返回 (Y_norm in [0,1], Cb_norm in [-0.5,0.5], Cr_norm in [-0.5,0.5])
+vec3 rgb_to_bt709_norm(vec3 rgb) {
+    float y  = 0.2126 * rgb.r + 0.7152 * rgb.g + 0.0722 * rgb.b;
+    float cb = -0.114572106 * rgb.r - 0.385427894 * rgb.g + 0.5 * rgb.b;
+    float cr = 0.5 * rgb.r - 0.454152908 * rgb.g - 0.045847092 * rgb.b;
+    return vec3(y, cb, cr);
+}
+
+vec3 sample_yuv_or_black(uint px, uint py) {
+    if (px >= pc.dst_width || py >= pc.dst_height) {
+        return vec3(0.0, 0.0, 0.0);
+    }
+    if ((pc.flags & 16u) != 0u && pc.mode == 0u) {
+        bool large_tier = (pc.flags & 32u) != 0u;
+        float g_u = clamp(pc.warp_u, 0.1875, 0.8125);
+        float g_v = clamp(pc.warp_v, 0.1875, 0.8125);
+        float inv_w = 1.0 / float(pc.dst_width);
+        float inv_h = 1.0 / float(pc.dst_height);
+        vec2 scaled_src = vec2(textureSize(src_tex_0, 0)) * pc.src0_rect.zw;
+        float sxc = invert_aadt_mesh_1d((float(px) + 0.5) * inv_w, g_u, large_tier);
+        float syc = invert_aadt_mesh_1d((float(py) + 0.5) * inv_h, g_v, large_tier);
+        float sx_next = invert_aadt_mesh_1d(min((float(px) + 1.5) * inv_w, 1.0), g_u, large_tier);
+        float sy_next = invert_aadt_mesh_1d(min((float(py) + 1.5) * inv_h, 1.0), g_v, large_tier);
+        float span_x = abs(sx_next - sxc) * scaled_src.x;
+        float span_y = abs(sy_next - syc) * scaled_src.y;
+        return rgb_to_bt709_norm(sample_aadt_pixel(sxc, syc, span_x, span_y));
+    }
+    return rgb_to_bt709_norm(sample_rgb_at_pixel(px, py));
+}
+
+float encode_y(float y_norm, bool full_range) {
+#if OUT_P010
+    float code10 = full_range
+        ? clamp(round(1023.0 * y_norm), 0.0, 1023.0)
+        : clamp(round(64.0 + 876.0 * y_norm), 64.0, 940.0);
+    return (code10 * 64.0) / 65535.0;
+#else
+    float code8 = full_range
+        ? clamp(round(255.0 * y_norm), 0.0, 255.0)
+        : clamp(round(16.0 + 219.0 * y_norm), 16.0, 235.0);
+    return code8 / 255.0;
+#endif
+}
+
+vec2 encode_uv(float cb_norm, float cr_norm, bool full_range) {
+#if OUT_P010
+    float u10 = full_range
+        ? clamp(round(512.0 + 1023.0 * cb_norm), 0.0, 1023.0)
+        : clamp(round(512.0 + 896.0 * cb_norm), 64.0, 960.0);
+    float v10 = full_range
+        ? clamp(round(512.0 + 1023.0 * cr_norm), 0.0, 1023.0)
+        : clamp(round(512.0 + 896.0 * cr_norm), 64.0, 960.0);
+    return vec2((u10 * 64.0) / 65535.0, (v10 * 64.0) / 65535.0);
+#else
+    float u8 = full_range
+        ? clamp(round(128.0 + 255.0 * cb_norm), 0.0, 255.0)
+        : clamp(round(128.0 + 224.0 * cb_norm), 16.0, 240.0);
+    float v8 = full_range
+        ? clamp(round(128.0 + 255.0 * cr_norm), 0.0, 255.0)
+        : clamp(round(128.0 + 224.0 * cr_norm), 16.0, 240.0);
+    return vec2(u8 / 255.0, v8 / 255.0);
+#endif
+}
+
+void main() {
+    uvec2 block = gl_GlobalInvocationID.xy;
+    uint x0 = block.x * 2u;
+    uint y0 = block.y * 2u;
+    if (x0 >= pc.coded_width || y0 >= pc.coded_height) {
+        return;
+    }
+
+    bool full_range = (pc.flags & 8u) != 0u;
+    bool use_aadt = (pc.flags & 16u) != 0u && pc.mode == 0u;
+
+    // 快速路径：整块 2x2 处于可见有效区域内（免除逐像素边界判断）
+    vec3 yuv00;
+    vec3 yuv10;
+    vec3 yuv01;
+    vec3 yuv11;
+    if (x0 + 1u < pc.dst_width && y0 + 1u < pc.dst_height) {
+        if (use_aadt) {
+            bool large_tier = (pc.flags & 32u) != 0u;
+            float g_u = clamp(pc.warp_u, 0.1875, 0.8125);
+            float g_v = clamp(pc.warp_v, 0.1875, 0.8125);
+            float inv_w = 1.0 / float(pc.dst_width);
+            float inv_h = 1.0 / float(pc.dst_height);
+            vec2 scaled_src = vec2(textureSize(src_tex_0, 0)) * pc.src0_rect.zw;
+
+            float sxc0 = invert_aadt_mesh_1d((float(x0) + 0.5) * inv_w, g_u, large_tier);
+            float sxc1 = invert_aadt_mesh_1d((float(x0 + 1u) + 0.5) * inv_w, g_u, large_tier);
+            float sxc2 = invert_aadt_mesh_1d(min((float(x0 + 2u) + 0.5) * inv_w, 1.0), g_u, large_tier);
+            float syc0 = invert_aadt_mesh_1d((float(y0) + 0.5) * inv_h, g_v, large_tier);
+            float syc1 = invert_aadt_mesh_1d((float(y0 + 1u) + 0.5) * inv_h, g_v, large_tier);
+            float syc2 = invert_aadt_mesh_1d(min((float(y0 + 2u) + 0.5) * inv_h, 1.0), g_v, large_tier);
+
+            float span_x0 = abs(sxc1 - sxc0) * scaled_src.x;
+            float span_x1 = (x0 + 2u < pc.dst_width) ? (abs(sxc2 - sxc1) * scaled_src.x) : span_x0;
+            float span_y0 = abs(syc1 - syc0) * scaled_src.y;
+            float span_y1 = (y0 + 2u < pc.dst_height) ? (abs(syc2 - syc1) * scaled_src.y) : span_y0;
+
+            yuv00 = rgb_to_bt709_norm(sample_aadt_pixel(sxc0, syc0, span_x0, span_y0));
+            yuv10 = rgb_to_bt709_norm(sample_aadt_pixel(sxc1, syc0, span_x1, span_y0));
+            yuv01 = rgb_to_bt709_norm(sample_aadt_pixel(sxc0, syc1, span_x0, span_y1));
+            yuv11 = rgb_to_bt709_norm(sample_aadt_pixel(sxc1, syc1, span_x1, span_y1));
+        } else {
+            yuv00 = rgb_to_bt709_norm(sample_rgb_at_pixel(x0, y0));
+            yuv10 = rgb_to_bt709_norm(sample_rgb_at_pixel(x0 + 1u, y0));
+            yuv01 = rgb_to_bt709_norm(sample_rgb_at_pixel(x0, y0 + 1u));
+            yuv11 = rgb_to_bt709_norm(sample_rgb_at_pixel(x0 + 1u, y0 + 1u));
+        }
+    } else if (x0 >= pc.dst_width || y0 >= pc.dst_height) {
+        // 整块 2x2 处于 64px 对齐黑边填充区，直接写黑不采样纹理
+        float y_black = encode_y(0.0, full_range);
+        vec2 uv_black = encode_uv(0.0, 0.0, full_range);
+        imageStore(dst_y, ivec2(x0, y0), vec4(y_black, 0.0, 0.0, 0.0));
+        if (x0 + 1u < pc.coded_width) {
+            imageStore(dst_y, ivec2(x0 + 1u, y0), vec4(y_black, 0.0, 0.0, 0.0));
+        }
+        if (y0 + 1u < pc.coded_height) {
+            imageStore(dst_y, ivec2(x0, y0 + 1u), vec4(y_black, 0.0, 0.0, 0.0));
+        }
+        if (x0 + 1u < pc.coded_width && y0 + 1u < pc.coded_height) {
+            imageStore(dst_y, ivec2(x0 + 1u, y0 + 1u), vec4(y_black, 0.0, 0.0, 0.0));
+        }
+        imageStore(dst_uv, ivec2(block), vec4(uv_black, 0.0, 0.0));
+        return;
+    } else {
+        yuv00 = sample_yuv_or_black(x0, y0);
+        yuv10 = sample_yuv_or_black(x0 + 1u, y0);
+        yuv01 = sample_yuv_or_black(x0, y0 + 1u);
+        yuv11 = sample_yuv_or_black(x0 + 1u, y0 + 1u);
+    }
+
+    imageStore(dst_y, ivec2(x0, y0), vec4(encode_y(yuv00.x, full_range), 0.0, 0.0, 0.0));
+    if (x0 + 1u < pc.coded_width) {
+        imageStore(dst_y, ivec2(x0 + 1u, y0), vec4(encode_y(yuv10.x, full_range), 0.0, 0.0, 0.0));
+    }
+    if (y0 + 1u < pc.coded_height) {
+        imageStore(dst_y, ivec2(x0, y0 + 1u), vec4(encode_y(yuv01.x, full_range), 0.0, 0.0, 0.0));
+    }
+    if (x0 + 1u < pc.coded_width && y0 + 1u < pc.coded_height) {
+        imageStore(dst_y, ivec2(x0 + 1u, y0 + 1u), vec4(encode_y(yuv11.x, full_range), 0.0, 0.0, 0.0));
+    }
+
+    vec2 avg_cbcr = 0.25 * (yuv00.yz + yuv10.yz + yuv01.yz + yuv11.yz);
+    vec2 uv = encode_uv(avg_cbcr.x, avg_cbcr.y, full_range);
+    imageStore(dst_uv, ivec2(block), vec4(uv, 0.0, 0.0));
+}

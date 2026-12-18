@@ -1,0 +1,38 @@
+[package]
+name = "pico-agent"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[dependencies]
+ash = { workspace = true }
+bytes = { workspace = true }
+ksni = { workspace = true }
+libc = { workspace = true }
+mdns-sd = { workspace = true }
+pico-ipc = { workspace = true, features = ["control", "render"] }
+pico-protocol = { workspace = true }
+pipewire = { workspace = true }
+prost = { workspace = true }
+rand = { workspace = true }
+reis = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+socket2 = { workspace = true }
+thiserror = { workspace = true }
+tokio = { workspace = true, features = ["fs", "io-util", "macros", "net", "process", "rt", "rt-multi-thread", "signal", "sync", "time"] }
+tracing = { workspace = true }
+tracing-subscriber = { workspace = true }
+wayland-client = { workspace = true }
+wayland-protocols = { workspace = true }
+wayland-protocols-misc = { workspace = true }
+wayland-protocols-wlr = { workspace = true }
+wl-clipboard-rs = { workspace = true }
+zbus = { workspace = true }
+
+[dev-dependencies]
+libloading = { workspace = true }
+openxr-sys = { workspace = true }
+tempfile = { workspace = true }

@@ -1,0 +1,47 @@
+[workspace]
+resolver = "3"
+members = [
+    "crates/pico-protocol",
+    "crates/pico-ipc",
+    "crates/pico-agent",
+    "crates/pico-gui",
+    "crates/pico-openxr",
+]
+
+[workspace.package]
+version = "0.2.0"
+edition = "2024"
+license = "MIT"
+repository = "https://git.shabi.id/id/pico-rs"
+publish = false
+
+[workspace.dependencies]
+pico-protocol = { path = "crates/pico-protocol" }
+pico-ipc = { path = "crates/pico-ipc", default-features = false }
+
+ash = "0.38"
+bytes = "1"
+gpui-kit = "1.0.0"
+ksni = "0.3.9"
+libc = "0.2"
+libloading = "0.8"
+mdns-sd = "0.22.1"
+openxr-sys = "0.15.0"
+pipewire = "0.10.1"
+prost = "0.14"
+rand = "0.9"
+reis = "0.7.1"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+socket2 = "0.6"
+tempfile = "3"
+thiserror = "2"
+tokio = { version = "1", default-features = false }
+tracing = "0.1"
+tracing-subscriber = "0.3"
+wayland-client = "0.31.15"
+wayland-protocols = { version = "0.32.13", features = ["client", "staging", "unstable"] }
+wayland-protocols-misc = { version = "0.3.12", features = ["client"] }
+wayland-protocols-wlr = { version = "0.3.12", features = ["client"] }
+wl-clipboard-rs = "0.9.5"
+zbus = { version = "5.19.0", features = ["tokio"] }

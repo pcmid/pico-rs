@@ -1,0 +1,19 @@
+[package]
+name = "pico-openxr"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[lib]
+name = "openxr_pico"
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+libc = { workspace = true }
+openxr-sys = { workspace = true }
+pico-ipc = { workspace = true, default-features = false, features = ["render"] }
+
+[dev-dependencies]
+libloading = { workspace = true }
