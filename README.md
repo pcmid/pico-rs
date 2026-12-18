@@ -40,8 +40,8 @@
   - 自适应 Wayland 桌面采集：优先使用 `ext-image-copy-capture-v1`，依次回退至 `zwlr-screencopy-v1` 与 XDG Desktop Portal ScreenCast + PipeWire。
   - 支持多屏与动态虚拟扩展屏、物理屏无损切换串流分辨率、跨端剪贴板同步（纯文本、HTML、RTF、PNG 图片）、头显控制桌面指针/键盘，以及本机 `evdev` 键鼠反控头显。
 - **无线 PCVR 串流与 OpenXR / OpenVR 集成**
-  - 内置 8 档单眼清晰度预设（1728×1728 至 5184×5184）、AVC / HEVC / HEVC 10-bit 编码选择、可调码率与自适应码率（ABR）链路遥测，以及 90 Hz 6DoF、手柄、26 关节手势追踪、眼动追踪与 52 维表情模拟数据通道。
-  - OpenXR 1.x 运行时支持 `XR_KHR_vulkan_enable`、`XR_KHR_vulkan_enable2`、`XR_KHR_convert_timespec_time`、`XR_EXT_hand_tracking`、`XR_EXT_eye_gaze_interaction` 与 `XR_BD_controller_interaction`。
+  - 内置 8 档单眼清晰度预设（1728×1728 至 5184×5184）、AVC / HEVC / HEVC 10-bit 编码选择、可调码率与自适应码率（ABR）链路遥测，以及头显 90 Hz 6DoF、26 关节裸手手势追踪、眼动追踪与 52 维表情模拟数据通道。
+  - OpenXR 1.x 运行时支持 `XR_KHR_vulkan_enable`、`XR_KHR_vulkan_enable2`、`XR_KHR_convert_timespec_time`、`XR_EXT_hand_tracking`、`XR_EXT_eye_gaze_interaction` 与 `XR_BD_controller_interaction`（实体 VR 手柄输入与震动尚未完成接入与真机测试，详见下方「当前限制」）。
   - 支持在控制面板一键切换 `~/.config/openxr/1/active_runtime.json` 并在切回时恢复原配置；检测到本机安装 `xrizer` 时会自动备份并接管 `~/.config/openvr/openvrpaths.vrpath` 以兼容 OpenVR 游戏。
   - 通过 `$XDG_STATE_HOME/pico-rs/openxr.sock` 回退套接字兼容 Steam Pressure Vessel 容器环境。
 - **双向音频**
@@ -133,6 +133,7 @@ cargo test --workspace
 
 ## 当前限制
 
+- **实体 VR 手柄**：因手头暂时没有实体 VR 手柄，目前尚未完成实体手柄按键/摇杆/扳机输入与震动反馈的接入和真机测试；当前已支持头显 6DoF、眼动追踪与 26 关节裸手手势。
 - **有线连接**：USB 串流与 DP-PCVR 有线直连推流目前尚未开放（当前已支持 Wayland DRM Lease 连接器能力探测）。
 - **传输协议**：当前使用局域网 TCP 多路复用 + `"PUPB"` 单播 UDP 链路探针，QUIC 传输模式尚未启用。
 - **平台范围**：仅面向 Linux 桌面与 OpenXR 生态，不覆盖 Windows / macOS。
