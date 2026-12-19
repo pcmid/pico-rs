@@ -144,7 +144,7 @@ impl EiInputClient {
                     return Err(format!("EIS protocol parse error: {err:?}"));
                 }
                 reis::PendingRequestResult::InvalidObject(id) => {
-                    tracing::trace!(object_id = id, "ignoring EIS event for unknown object");
+                    tracing::trace!(target: super::LOG_TARGET, object_id = id, "ignoring EIS event for unknown object");
                 }
             }
         }

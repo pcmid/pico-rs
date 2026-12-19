@@ -22,6 +22,8 @@ mod types;
 mod wayland_common;
 mod wlr_screencopy;
 
+const LOG_TARGET: &str = module_path!();
+
 pub use pipeline::{CapturedDesktopFrameMeta, DesktopStreamError, DesktopStreamPipeline};
 pub use pipewire_pod::{
     ParsedPipeWireVideoFormat, PipeWireFormatOffer, build_pipewire_buffers_param_pod,

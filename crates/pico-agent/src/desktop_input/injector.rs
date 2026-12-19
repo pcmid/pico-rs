@@ -225,6 +225,7 @@ impl DesktopInputInjector {
             }
             MOTION_ACTION_HOVER_EXIT => {
                 tracing::trace!(
+                    target: super::LOG_TARGET,
                     display_id = %display_id,
                     "ray pointer exited display bounds; releasing all pressed desktop virtual inputs"
                 );
@@ -232,6 +233,7 @@ impl DesktopInputInjector {
             }
             other => {
                 tracing::trace!(
+                    target: super::LOG_TARGET,
                     display_id = %display_id,
                     action = other,
                     x = nx,
@@ -252,6 +254,7 @@ impl DesktopInputInjector {
     pub fn handle_shell_button_event(&mut self, ev: &XrShellInputButtonEvent) {
         if ev.source_type == XR_SHELL_SOURCE_DISPLAY_REGION && !ev.active {
             tracing::trace!(
+                target: super::LOG_TARGET,
                 sample_time_ms = ev.sample_time_ms,
                 source_type = ev.source_type,
                 button_id = ev.button_id,
@@ -260,6 +263,7 @@ impl DesktopInputInjector {
             self.release_all_pressed();
         } else {
             tracing::trace!(
+                target: super::LOG_TARGET,
                 sample_time_ms = ev.sample_time_ms,
                 source_type = ev.source_type,
                 button_id = ev.button_id,
@@ -273,6 +277,7 @@ impl DesktopInputInjector {
     pub fn handle_input_device_event(&mut self, ev: &InputDeviceEvent) {
         let Some(dev_type) = ev.device_type_enum() else {
             tracing::trace!(
+                target: super::LOG_TARGET,
                 device_type = ev.device_type,
                 keycode = ev.keycode,
                 "ignoring InputDeviceEvent with unknown device_type"
@@ -340,6 +345,7 @@ impl DesktopInputInjector {
                         );
                     } else {
                         tracing::trace!(
+                            target: super::LOG_TARGET,
                             keycode = other,
                             down = ev.down,
                             "unmapped mouse InputDeviceEvent keycode"
@@ -361,6 +367,7 @@ impl DesktopInputInjector {
                     );
                 } else {
                     tracing::trace!(
+                        target: super::LOG_TARGET,
                         ?dev_type,
                         keycode = ev.keycode,
                         down = ev.down,

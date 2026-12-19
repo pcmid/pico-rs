@@ -232,7 +232,7 @@ pub(super) fn parse_portal_remote_streams(
     let mut out = Vec::new();
     for (node_id, props) in raw_streams {
         if node_id == 0 {
-            tracing::warn!("ignoring invalid zero PipeWire stream_id from RemoteDesktop.Start");
+            tracing::warn!(target: super::LOG_TARGET, "ignoring invalid zero PipeWire stream_id from RemoteDesktop.Start");
             continue;
         }
         let Some((w, h)) = props
@@ -241,6 +241,7 @@ pub(super) fn parse_portal_remote_streams(
             .filter(|&(w, h)| w > 0 && h > 0)
         else {
             tracing::warn!(
+                target: super::LOG_TARGET,
                 stream_id = node_id,
                 "ignoring RemoteDesktop ScreenCast stream missing valid positive size metadata"
             );

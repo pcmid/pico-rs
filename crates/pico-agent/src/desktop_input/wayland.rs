@@ -103,6 +103,7 @@ impl WaylandVirtualInputBackend {
 
         let initial_displays = state.effective_displays();
         tracing::info!(
+            target: super::LOG_TARGET,
             has_pointer = default_pointer.is_some(),
             pointer_version = state.pointer_mgr_version,
             has_keyboard = virtual_keyboard.is_some(),

@@ -202,6 +202,7 @@ impl PortalRemoteDesktopBackend {
                         match EiInputClient::from_stream(stream, "pico-rs-desktop-input") {
                             Ok(client) => {
                                 tracing::info!(
+                                    target: super::LOG_TARGET,
                                     "initialized Tier 2 RemoteDesktop Portal + EIS backend"
                                 );
                                 Ok(Phase1Outcome::EisReady {
@@ -212,6 +213,7 @@ impl PortalRemoteDesktopBackend {
                             }
                             Err(err) => {
                                 tracing::warn!(
+                                    target: super::LOG_TARGET,
                                     ?err,
                                     "RemoteDesktop ConnectToEIS handshake failed; closing Portal session"
                                 );
@@ -268,6 +270,7 @@ impl PortalRemoteDesktopBackend {
             }
 
             tracing::info!(
+                target: super::LOG_TARGET,
                 reason = %eis_reason,
                 "RemoteDesktop ConnectToEIS unavailable after Phase 1 Start; opening Phase 2 session with ScreenCast.SelectSources for DBus Notify* fallback"
             );
@@ -352,6 +355,7 @@ impl PortalRemoteDesktopBackend {
                 let streams = parse_portal_remote_streams(&start_results);
                 if streams.is_empty() {
                     tracing::warn!(
+                        target: super::LOG_TARGET,
                         "RemoteDesktop Phase 2 Start returned no valid non-zero ScreenCast stream with positive size; closing session and falling back"
                     );
                     return Err(
@@ -361,6 +365,7 @@ impl PortalRemoteDesktopBackend {
                 }
 
                 tracing::info!(
+                    target: super::LOG_TARGET,
                     stream_count = streams.len(),
                     "initialized Tier 2 RemoteDesktop Portal DBus Notify* fallback backend"
                 );
@@ -436,6 +441,7 @@ impl DesktopInputBackend for PortalRemoteDesktopBackend {
                 let Some(stream) = select_portal_remote_stream(streams, displays, display_id)
                 else {
                     tracing::warn!(
+                        target: super::LOG_TARGET,
                         display_id,
                         "skipping RemoteDesktop NotifyPointerMotionAbsolute because no valid non-zero ScreenCast stream_id is available"
                     );

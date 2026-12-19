@@ -26,7 +26,7 @@ pub(super) fn open_best_system_backend(
     match WaylandVirtualInputBackend::connect_env() {
         Ok(wl) => return Ok(Box::new(wl)),
         Err(err) => {
-            tracing::trace!(reason = %err, "Tier 1 Wayland virtual input unavailable");
+            tracing::trace!(target: super::LOG_TARGET, reason = %err, "Tier 1 Wayland virtual input unavailable");
             errors.push(format!("Tier1(Wayland): {err}"));
         }
     }
@@ -44,7 +44,7 @@ pub(super) fn open_best_system_backend(
             return Ok(Box::new(portal));
         }
         Err(err) => {
-            tracing::trace!(reason = %err, "Tier 2 RemoteDesktop Portal unavailable");
+            tracing::trace!(target: super::LOG_TARGET, reason = %err, "Tier 2 RemoteDesktop Portal unavailable");
             errors.push(format!("Tier2(Portal): {err}"));
         }
     }
@@ -52,7 +52,7 @@ pub(super) fn open_best_system_backend(
     match UinputDesktopInputBackend::open_default() {
         Ok(uinput) => return Ok(Box::new(uinput)),
         Err(err) => {
-            tracing::trace!(reason = %err, "Tier 3 /dev/uinput unavailable");
+            tracing::trace!(target: super::LOG_TARGET, reason = %err, "Tier 3 /dev/uinput unavailable");
             errors.push(format!("Tier3(uinput): {err}"));
         }
     }
@@ -92,6 +92,7 @@ impl WorkerBackendSlot {
                     match open_best_system_backend(portal_restore_token, Some(cancel_rx.clone())) {
                         Ok(opened) => {
                             tracing::info!(
+                                target: super::LOG_TARGET,
                                 tier = ?opened.tier(),
                                 "activated desktop input injection backend"
                             );
@@ -100,9 +101,10 @@ impl WorkerBackendSlot {
                         }
                         Err(err) => {
                             tracing::warn!(
+                                target: super::LOG_TARGET,
                                 "no desktop input injection backend available; retry in 5s"
                             );
-                            tracing::trace!(detail = %err, "desktop input backend probe details");
+                            tracing::trace!(target: super::LOG_TARGET, detail = %err, "desktop input backend probe details");
                             *last_failed_at = Some(Instant::now());
                             return None;
                         }
@@ -325,6 +327,7 @@ pub(super) fn run_input_worker(
     while let Some(QueuedInputCommand { cmd, enqueued_at }) = queue.pop_next() {
         if is_stale_input_command(&cmd, enqueued_at, stale_max_age) {
             tracing::trace!(
+                target: super::LOG_TARGET,
                 age_ms = enqueued_at.elapsed().as_millis() as u64,
                 "discarding stale queued desktop input press/motion event"
             );
@@ -347,8 +350,8 @@ pub(super) fn run_input_worker(
                 if let Some(backend) = slot.get_open_only()
                     && let Err(err) = backend.release_all()
                 {
-                    tracing::warn!("failed to release pressed desktop input state");
-                    tracing::trace!(detail = %err, "release_all backend error");
+                    tracing::warn!(target: super::LOG_TARGET, "failed to release pressed desktop input state");
+                    tracing::trace!(target: super::LOG_TARGET, detail = %err, "release_all backend error");
                 }
             }
             DesktopInputCommand::MotionAbsolute {
@@ -359,6 +362,7 @@ pub(super) fn run_input_worker(
                 if let Some(backend) = slot.get_or_open() {
                     if enqueued_at.elapsed() > stale_max_age {
                         tracing::trace!(
+                            target: super::LOG_TARGET,
                             age_ms = enqueued_at.elapsed().as_millis() as u64,
                             "discarding stale MotionAbsolute after backend open"
                         );
@@ -368,7 +372,7 @@ pub(super) fn run_input_worker(
                         backend.update_displays(&cached_displays);
                     }
                     if let Err(err) = backend.motion_absolute(&display_id, norm_x, norm_y) {
-                        tracing::trace!(detail = %err, "motion_absolute injection failed");
+                        tracing::trace!(target: super::LOG_TARGET, detail = %err, "motion_absolute injection failed");
                     }
                 }
             }
@@ -376,13 +380,14 @@ pub(super) fn run_input_worker(
                 if let Some(backend) = slot.get_or_open() {
                     if enqueued_at.elapsed() > stale_max_age {
                         tracing::trace!(
+                            target: super::LOG_TARGET,
                             age_ms = enqueued_at.elapsed().as_millis() as u64,
                             "discarding stale MotionRelative after backend open"
                         );
                         continue;
                     }
                     if let Err(err) = backend.motion_relative(dx, dy) {
-                        tracing::trace!(detail = %err, "motion_relative injection failed");
+                        tracing::trace!(target: super::LOG_TARGET, detail = %err, "motion_relative injection failed");
                     }
                 }
             }
@@ -393,6 +398,7 @@ pub(super) fn run_input_worker(
                 if let Some(backend) = slot.get_or_open() {
                     if pressed && enqueued_at.elapsed() > stale_max_age {
                         tracing::trace!(
+                            target: super::LOG_TARGET,
                             evdev_button,
                             age_ms = enqueued_at.elapsed().as_millis() as u64,
                             "discarding stale PointerButton press after backend open"
@@ -401,6 +407,7 @@ pub(super) fn run_input_worker(
                     }
                     if let Err(err) = backend.pointer_button(evdev_button, pressed) {
                         tracing::trace!(
+                            target: super::LOG_TARGET,
                             evdev_button,
                             pressed,
                             detail = %err,
@@ -413,13 +420,14 @@ pub(super) fn run_input_worker(
                 if let Some(backend) = slot.get_or_open() {
                     if enqueued_at.elapsed() > stale_max_age {
                         tracing::trace!(
+                            target: super::LOG_TARGET,
                             age_ms = enqueued_at.elapsed().as_millis() as u64,
                             "discarding stale PointerScroll after backend open"
                         );
                         continue;
                     }
                     if let Err(err) = backend.pointer_scroll(dx, dy) {
-                        tracing::trace!(dx, dy, detail = %err, "pointer_scroll injection failed");
+                        tracing::trace!(target: super::LOG_TARGET, dx, dy, detail = %err, "pointer_scroll injection failed");
                     }
                 }
             }
@@ -427,6 +435,7 @@ pub(super) fn run_input_worker(
                 if let Some(backend) = slot.get_or_open() {
                     if pressed && enqueued_at.elapsed() > stale_max_age {
                         tracing::trace!(
+                            target: super::LOG_TARGET,
                             evdev_key,
                             age_ms = enqueued_at.elapsed().as_millis() as u64,
                             "discarding stale Key press after backend open"
@@ -434,7 +443,7 @@ pub(super) fn run_input_worker(
                         continue;
                     }
                     if let Err(err) = backend.key(evdev_key, pressed) {
-                        tracing::trace!(evdev_key, pressed, detail = %err, "key injection failed");
+                        tracing::trace!(target: super::LOG_TARGET, evdev_key, pressed, detail = %err, "key injection failed");
                     }
                 }
             }

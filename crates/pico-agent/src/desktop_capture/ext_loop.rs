@@ -180,6 +180,7 @@ impl ExtWaylandSession {
             ));
         }
         tracing::info!(
+            target: super::LOG_TARGET,
             paint_cursors,
             "reconfigured ext-image-copy-capture-v1 MainVideo paint_cursors without resetting stream"
         );

@@ -26,6 +26,8 @@ mod wayland;
 mod wayland_state;
 mod worker;
 
+const LOG_TARGET: &str = module_path!();
+
 pub use eis::EiInputClient;
 pub use injector::DesktopInputInjector;
 pub use keymap::standard_us_evdev_xkb_keymap;

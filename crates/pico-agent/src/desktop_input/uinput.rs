@@ -284,6 +284,7 @@ impl UinputDesktopInputBackend {
         }
 
         tracing::info!(
+            target: super::LOG_TARGET,
             registered_inode = ?registered_inode,
             "initialized Tier 3 /dev/uinput virtual HID backend"
         );
