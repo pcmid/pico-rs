@@ -340,7 +340,11 @@ fn qa_round1_local_nic_sorting_dp_en_label_vst_tracks_and_layout_guardrails() {
         "outer main-page-body must not scroll so top segmented bars remain sticky"
     );
 
-    let modal_src = fs::read_to_string(manifest_dir.join("src/ui/confirm_modal.rs")).unwrap();
+    let modal_src = read_module_sources(
+        manifest_dir,
+        "src/ui/confirm_modal.rs",
+        "src/ui/confirm_modal",
+    );
     assert!(modal_src.contains(".max_h(px(520.))"));
     assert!(modal_src.contains("local-ip-list-scroll"));
     assert!(modal_src.contains(".max_h(px(260.))"));

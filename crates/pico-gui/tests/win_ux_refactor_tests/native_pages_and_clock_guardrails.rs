@@ -1,5 +1,3 @@
-use std::fs;
-
 use pico_gui::i18n::{self};
 use pico_gui::state::{NavPage, SettingsSubTab};
 use pico_ipc::control::UiLocale;
@@ -22,7 +20,11 @@ fn windows_native_pages_strict_alignment_guardrails_and_settings_subtab_routes()
         "src/ui/settings_view.rs",
         "src/ui/settings_view",
     );
-    let conn_src = fs::read_to_string(manifest_dir.join("src/ui/connection_view.rs")).unwrap();
+    let conn_src = read_module_sources(
+        manifest_dir,
+        "src/ui/connection_view.rs",
+        "src/ui/connection_view",
+    );
 
     // 1) 「设置 -> 桌面显示」严格仅包含原生 Windows 的 3 张卡片（文字锐化 / 抗闪烁强度 / 跨端剪贴板）
     let desktop_fn = settings_src

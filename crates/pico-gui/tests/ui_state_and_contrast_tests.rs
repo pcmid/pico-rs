@@ -695,8 +695,10 @@ fn native_button_visual_state_resolution_single_layer_disabled_contrast_and_fg_i
 
     // 6) 源码护栏：确认 NativeButton::render 内层 label/icon 不再写死 `.text_color(` 遮蔽 hover_fg/active_fg，
     //    且外层始终无条件注册 `.hover(`
-    let theme_src =
-        fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("src/ui/theme.rs")).unwrap();
+    let theme_src = fs::read_to_string(
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("src/ui/theme/native_button.rs"),
+    )
+    .unwrap();
     let render_block = theme_src
         .split("impl RenderOnce for NativeButton")
         .nth(1)

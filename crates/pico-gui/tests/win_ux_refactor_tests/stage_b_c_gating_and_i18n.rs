@@ -112,7 +112,11 @@ fn stage_b_host_input_capture_native_auto_km_gating_and_no_custom_diag_controls(
     assert!(!settings_src.contains("popover-host-capture-edge"));
     assert!(!settings_src.contains("ButtonCustomVariant"));
 
-    let conn_src = fs::read_to_string(manifest_dir.join("src/ui/connection_view.rs")).unwrap();
+    let conn_src = read_module_sources(
+        manifest_dir,
+        "src/ui/connection_view.rs",
+        "src/ui/connection_view",
+    );
     assert!(!conn_src.contains("btn-device-pch-toggle"));
     assert!(!conn_src.contains("HostInputControlRowTitle"));
     assert!(!conn_src.contains("set_host_input_capture_active"));
