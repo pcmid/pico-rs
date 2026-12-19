@@ -11,7 +11,7 @@ use pico_ipc::control::{
     VideoEncoderBackendKind, VrCodecPreference,
 };
 
-use super::harness::contains_cjk;
+use super::harness::{contains_cjk, read_module_sources, read_ui_mod_sources};
 
 // =============================================================================
 // 8. 审查第 1 轮 VR 编码门控 + OpenXR 单一状态源幂等拦截 + 语言单一状态源回归测试
@@ -176,8 +176,8 @@ fn review_r1_vr_codec_gating_openxr_noop_language_sync_and_reconnect_log_notice_
     // 3) 语言单一状态源源码护栏：彻底消除 UiLanguageSyncTracker 与 gui.json 语言双写反向覆盖
     let manifest_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
     let prefs_src = fs::read_to_string(manifest_dir.join("src/prefs.rs")).unwrap();
-    let state_src = fs::read_to_string(manifest_dir.join("src/state.rs")).unwrap();
-    let ui_mod_src = fs::read_to_string(manifest_dir.join("src/ui/mod.rs")).unwrap();
+    let state_src = read_module_sources(manifest_dir, "src/state.rs", "src/state");
+    let ui_mod_src = read_ui_mod_sources(manifest_dir);
     assert!(!prefs_src.contains("set_language"));
     assert!(!prefs_src.contains("UiLanguagePreference"));
     assert!(!state_src.contains("UiLanguageSyncTracker"));
@@ -327,7 +327,7 @@ fn qa_round1_local_nic_sorting_dp_en_label_vst_tracks_and_layout_guardrails() {
     assert!(vst_src.contains("vst-hue-track"));
     assert!(vst_src.contains("vst-transparency-track"));
 
-    let mod_src = fs::read_to_string(manifest_dir.join("src/ui/mod.rs")).unwrap();
+    let mod_src = read_ui_mod_sources(manifest_dir);
     assert!(mod_src.contains("blocking_shutdown_agent_with_timeout"));
     assert!(mod_src.contains(".track_focus(&self.root_focus_handle)"));
     assert!(mod_src.contains("intercept_keystrokes"));
@@ -400,7 +400,11 @@ fn audio_mic_volume_state_clamping_honest_disabled_controls_and_abr_bilingual_co
 
     // 3) 源码护栏：麦克风音量滑块正式解除硬置灰并接入事件订阅，未实现项保持诚实置灰
     let manifest_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
-    let settings_src = fs::read_to_string(manifest_dir.join("src/ui/settings_view.rs")).unwrap();
+    let settings_src = read_module_sources(
+        manifest_dir,
+        "src/ui/settings_view.rs",
+        "src/ui/settings_view",
+    );
     assert!(
         settings_src.contains("let mic_vol_disabled = audio_disabled || !s.audio_mic_enabled;")
     );
@@ -410,7 +414,7 @@ fn audio_mic_volume_state_clamping_honest_disabled_controls_and_abr_bilingual_co
     assert!(settings_src.contains("sw-audio-mic-denoise"));
     assert!(settings_src.contains("sw-audio-auto-mic"));
 
-    let mod_src = fs::read_to_string(manifest_dir.join("src/ui/mod.rs")).unwrap();
+    let mod_src = read_ui_mod_sources(manifest_dir);
     assert!(mod_src.contains("&audio_mic_vol_slider,"));
     assert!(mod_src.contains("set_audio_mic_volume_pct(pct)"));
 

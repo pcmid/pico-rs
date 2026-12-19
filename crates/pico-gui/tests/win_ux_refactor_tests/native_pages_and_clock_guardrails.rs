@@ -4,7 +4,7 @@ use pico_gui::i18n::{self};
 use pico_gui::state::{NavPage, SettingsSubTab};
 use pico_ipc::control::UiLocale;
 
-use super::harness::contains_cjk;
+use super::harness::{contains_cjk, read_module_sources};
 
 // =============================================================================
 // 10. 原生 Windows PICO Connect v20.6.7.8 逐页对齐与设置子 Tab 路由专项护栏测试
@@ -17,7 +17,11 @@ fn windows_native_pages_strict_alignment_guardrails_and_settings_subtab_routes()
     use std::path::Path;
 
     let manifest_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
-    let settings_src = fs::read_to_string(manifest_dir.join("src/ui/settings_view.rs")).unwrap();
+    let settings_src = read_module_sources(
+        manifest_dir,
+        "src/ui/settings_view.rs",
+        "src/ui/settings_view",
+    );
     let conn_src = fs::read_to_string(manifest_dir.join("src/ui/connection_view.rs")).unwrap();
 
     // 1) 「设置 -> 桌面显示」严格仅包含原生 Windows 的 3 张卡片（文字锐化 / 抗闪烁强度 / 跨端剪贴板）

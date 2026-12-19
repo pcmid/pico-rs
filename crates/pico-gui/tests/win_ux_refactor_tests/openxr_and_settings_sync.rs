@@ -8,6 +8,8 @@ use pico_ipc::control::{
     OpenXrRuntimeChoice, UiLocale,
 };
 
+use super::harness::{read_module_sources, read_ui_mod_sources};
+
 #[test]
 fn openxr_steamvr_disabled_gating_and_chinese_error_localization() {
     // 1) 只要无可回滚 SteamVR / 原始配置（can_rollback == false），无论当前是否已激活 PICO XR，
@@ -328,7 +330,11 @@ fn openxr_readonly_diagnostics_mismatch_repair_and_disabled_selection_guardrails
             "system_diag_view.rs must retain read-only diagnostic / mismatch repair hook {required}"
         );
     }
-    let settings_src = fs::read_to_string(manifest_dir.join("src/ui/settings_view.rs")).unwrap();
+    let settings_src = read_module_sources(
+        manifest_dir,
+        "src/ui/settings_view.rs",
+        "src/ui/settings_view",
+    );
     assert!(settings_src.contains("oxr.is_choice_selected("));
     assert!(settings_src.contains("format_openxr_dropdown_trigger_label("));
     assert!(settings_src.contains("runtime_choice_label(locale, choice)"));
@@ -414,7 +420,11 @@ fn settings_per_field_sync_merge_and_unique_dropdown_scroll_ids() {
 
     // 4) 下拉 Popover 滚动容器 ID 唯一，不再重复复用 popover-game-res-scroll
     let manifest_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
-    let settings_src = fs::read_to_string(manifest_dir.join("src/ui/settings_view.rs")).unwrap();
+    let settings_src = read_module_sources(
+        manifest_dir,
+        "src/ui/settings_view.rs",
+        "src/ui/settings_view",
+    );
     assert_eq!(
         settings_src.matches("\"popover-game-res-scroll\"").count(),
         1
@@ -537,7 +547,7 @@ fn settings_per_field_sync_merge_and_unique_dropdown_scroll_ids() {
     assert_eq!(offline_form.draft_streaming.game_sharpen_pct, 40);
 
     // 7) UI 下发入口守护：立即提交与防抖到期消费前必须调用 reconcile_settings_with_latest_ipc 预合并最新后台快照
-    let mod_src = fs::read_to_string(manifest_dir.join("src/ui/mod.rs")).unwrap();
+    let mod_src = read_ui_mod_sources(manifest_dir);
     for needle in [
         "self.reconcile_settings_with_latest_ipc();\n        match self.settings.apply_streaming_immediate",
         "self.reconcile_settings_with_latest_ipc();\n        if let Some(cmd) = self.settings.apply_policy_immediate",

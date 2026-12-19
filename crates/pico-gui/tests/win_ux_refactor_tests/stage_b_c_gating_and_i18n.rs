@@ -4,7 +4,7 @@ use pico_gui::i18n::{self, tr};
 use pico_gui::state::{NavPage, SettingsFormState, SystemDiagSubTab, resolve_initial_route};
 use pico_ipc::control::{ControlCommand, DaemonStateView, HostCapabilities, UiLocale};
 
-use super::harness::contains_cjk;
+use super::harness::{contains_cjk, read_module_sources};
 
 #[test]
 fn stage_b_host_input_capture_native_auto_km_gating_and_no_custom_diag_controls() {
@@ -100,7 +100,11 @@ fn stage_b_host_input_capture_native_auto_km_gating_and_no_custom_diag_controls(
     // 4) UI source guardrails: ZERO custom desktop-input/PCH/virtual-display controls anywhere in
     //    Settings, Device, or System & Diagnostics; only native sw-general-auto-km + read-only capabilities matrix remain.
     let manifest_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
-    let settings_src = fs::read_to_string(manifest_dir.join("src/ui/settings_view.rs")).unwrap();
+    let settings_src = read_module_sources(
+        manifest_dir,
+        "src/ui/settings_view.rs",
+        "src/ui/settings_view",
+    );
     assert!(settings_src.contains("sw-general-auto-km"));
     assert!(settings_src.contains("gates.host_input_capture.available"));
     assert!(!settings_src.contains("sw-desktop-host-input-capture"));
@@ -137,7 +141,7 @@ fn stage_b_host_input_capture_native_auto_km_gating_and_no_custom_diag_controls(
     assert!(diag_src.contains("CapDesktopInputInjection"));
     assert!(diag_src.contains("CapVirtualDisplayBackend"));
     // Legacy Wayland overlay / pointer-constraints / Portal InputCapture copy must be completely gone.
-    let i18n_src = fs::read_to_string(manifest_dir.join("src/i18n.rs")).unwrap();
+    let i18n_src = read_module_sources(manifest_dir, "src/i18n.rs", "src/i18n");
     for legacy in [
         "InputCapture Portal",
         "InputCapture EIS",
@@ -231,7 +235,11 @@ fn stage_c_virtual_display_gating_bilingual_i18n_and_ui_guardrails() {
 
     // 4) UI source guardrails: virtual display status lives strictly inside read-only capability matrix
     let manifest_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
-    let settings_src = fs::read_to_string(manifest_dir.join("src/ui/settings_view.rs")).unwrap();
+    let settings_src = read_module_sources(
+        manifest_dir,
+        "src/ui/settings_view.rs",
+        "src/ui/settings_view",
+    );
     assert!(!settings_src.contains("DesktopVirtualDisplayTitle"));
     assert!(!settings_src.contains("ButtonCustomVariant"));
 
