@@ -149,12 +149,28 @@ pub(crate) fn infer_target_dir_from_exe(exe: &Path) -> Option<PathBuf> {
 
 pub(crate) fn locate_or_build_cdylib() -> PathBuf {
     let exe = std::env::current_exe().expect("无法获取当前测试可执行文件路径");
+    let workspace_target = std::env::var_os("CARGO_TARGET_DIR")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target"));
+    let workspace_cdylib = workspace_target.join("debug").join("libopenxr_pico.so");
+    if workspace_cdylib.is_file() {
+        return workspace_cdylib;
+    }
+
+    let mut cmd = Command::new(env!("CARGO"));
+    cmd.args(["build", "-p", "pico-openxr", "--lib", "--locked"]);
+    let status = cmd.status().expect("构建 pico-openxr cdylib 失败");
+    assert!(status.success(), "构建 pico-openxr cdylib 返回非零状态");
+    if workspace_cdylib.is_file() {
+        return workspace_cdylib;
+    }
+
     let find_existing = || -> Vec<(SystemTime, PathBuf)> {
         let mut out = Vec::new();
         let mut roots: Vec<PathBuf> = exe.ancestors().skip(1).map(Path::to_path_buf).collect();
         if let Some(tdir) = infer_target_dir_from_exe(&exe) {
             roots.push(tdir.join("debug"));
-            roots.push(tdir.join("release"));
         }
         for root in roots {
             let direct = root.join("libopenxr_pico.so");
@@ -182,20 +198,7 @@ pub(crate) fn locate_or_build_cdylib() -> PathBuf {
         out
     };
 
-    let mut candidates = find_existing();
-    if candidates.is_empty() {
-        let mut cmd = Command::new(env!("CARGO"));
-        cmd.args(["build", "-p", "pico-openxr", "--lib", "--locked"]);
-        if std::env::var_os("CARGO_TARGET_DIR").is_none()
-            && let Some(tdir) = infer_target_dir_from_exe(&exe)
-        {
-            cmd.arg("--target-dir").arg(tdir);
-        }
-        let status = cmd.status().expect("构建 pico-openxr cdylib 失败");
-        assert!(status.success(), "构建 pico-openxr cdylib 返回非零状态");
-        candidates = find_existing();
-    }
-    candidates
+    find_existing()
         .into_iter()
         .max_by(|(t1, p1), (t2, p2)| t1.cmp(t2).then_with(|| p1.cmp(p2)))
         .map(|(_, p)| p)

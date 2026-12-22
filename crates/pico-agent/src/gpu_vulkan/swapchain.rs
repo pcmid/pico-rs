@@ -11,7 +11,7 @@ use super::helpers::{
 };
 
 impl VulkanGpuContext {
-    /// 跨厂商查找指定格式和用途支持的单平面 DRM Format Modifier 列表（用于 OpenXR DMA-BUF 导出与 Wayland 抓屏缓冲分配）。
+    /// 跨厂商查找指定格式和用途支持的单平面 DRM Format Modifier 列表（用于 Wayland 抓屏缓冲分配）。
     pub fn query_exportable_dmabuf_modifiers(
         &self,
         format: vk::Format,
@@ -192,10 +192,8 @@ impl VulkanGpuContext {
 
     /// 服务端单向分配跨厂商 OpenXR 3 槽（或指定槽位数）Vulkan Swapchain。
     ///
-    /// - `sample_count == 1 && array_size == 1` 且物理设备/格式支持 DRM Modifier 时：
-    ///   使用 `VK_IMAGE_TILING_DRM_FORMAT_MODIFIER_EXT` + `DMA_BUF_BIT_EXT` 导出；
-    /// - MSAA (`sample_count > 1`)、多图层 (`array_size > 1`) 或不支持 DRM Modifier 时：
-    ///   自动回退 `VK_IMAGE_TILING_OPTIMAL` + `OPAQUE_FD_BIT_KHR`。
+    /// 统一使用 `VK_IMAGE_TILING_OPTIMAL` + `VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD_BIT_KHR` 导出，
+    /// 下发 `drm_format_modifier: None`（与 Monado / WiVRn 及 Proton `winevulkan` / `xrizer` 对齐）。
     #[allow(clippy::too_many_arguments)]
     pub fn allocate_swapchain(
         self: &Arc<Self>,
@@ -222,13 +220,6 @@ impl VulkanGpuContext {
         let vk_usage = map_xr_usage_to_vk_usage(usage_flags, format);
         let vk_samples = sample_count_to_vk_flags(sample_count)?;
 
-        // 优先策略：单采样单图层且硬件支持单平面可导出 DRM Format Modifier -> DMA-BUF
-        let drm_modifiers = if sample_count == 1 && array_size == 1 {
-            self.query_exportable_dmabuf_modifiers(vk_format, vk_usage, None)
-        } else {
-            Vec::new()
-        };
-
         struct PartialSlotsGuard<'a> {
             dev: &'a ash::Device,
             slots: Vec<VulkanSwapchainSlot>,
@@ -248,34 +239,15 @@ impl VulkanGpuContext {
             }
         }
 
-        let use_dmabuf = !drm_modifiers.is_empty();
         let mut guard = PartialSlotsGuard {
             dev: &self.device,
             slots: Vec::with_capacity(slot_count as usize),
         };
 
         for _ in 0..slot_count {
-            let slot = if use_dmabuf {
-                self.allocate_single_dmabuf_slot(
-                    ext_mem_fd,
-                    width,
-                    height,
-                    format,
-                    vk_format,
-                    vk_usage,
-                    &drm_modifiers,
-                )
-                .or_else(|_| {
-                    self.allocate_single_opaque_slot(
-                        ext_mem_fd, width, height, format, vk_format, array_size, vk_samples,
-                        vk_usage,
-                    )
-                })?
-            } else {
-                self.allocate_single_opaque_slot(
-                    ext_mem_fd, width, height, format, vk_format, array_size, vk_samples, vk_usage,
-                )?
-            };
+            let slot = self.allocate_single_opaque_slot(
+                ext_mem_fd, width, height, format, vk_format, array_size, vk_samples, vk_usage,
+            )?;
             guard.slots.push(slot);
         }
 

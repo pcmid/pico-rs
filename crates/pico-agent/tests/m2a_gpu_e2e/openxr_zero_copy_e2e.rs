@@ -1,4 +1,4 @@
-use std::ffi::{CStr, c_void};
+use std::ffi::{CStr, CString, c_char, c_void};
 use std::mem::{size_of, transmute};
 use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4};
 use std::path::PathBuf;
@@ -650,4 +650,398 @@ async fn real_vulkan_openxr_zero_copy_sync_fd_h264_hevc8_hevc10_e2e() {
         sync_fds_after, sync_fds_before,
         "SYNC_FD (sync_file) 发生泄漏: before={sync_fds_before}, after={sync_fds_after}"
     );
+}
+
+// =============================================================================
+// 测试 4b（xrizer / Proton 对齐回归）：真实 Vulkan 1.0 + XR_KHR_vulkan_enable (v1) 客户端
+//         按 xrGetVulkanInstanceExtensionsKHR / xrGetVulkanDeviceExtensionsKHR 建设备，
+//         验证不含 DMA-BUF/DRM modifier、含 dedicated_allocation / get_memory_requirements2，
+//         且可零拷贝导入服务端 OPAQUE_FD 3 槽 Swapchain 并零 FD 泄漏退出
+// =============================================================================
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn real_vulkan_1_0_xrizer_legacy_enable_opaque_fd_swapchain_e2e() {
+    let _gpu_guard = GPU_E2E_LOCK.lock().await;
+    let Ok(server_probe_ctx) = VulkanGpuContext::new_default() else {
+        eprintln!("[skip] 无可用 Vulkan GPU，跳过 Vulkan 1.0 XR_KHR_vulkan_enable 回归测试");
+        return;
+    };
+    drop(server_probe_ctx);
+
+    let cdylib_path = locate_or_build_cdylib();
+    let temp = tempfile::tempdir().expect("创建隔离 TempDir 失败");
+    let runtime_paths = RuntimePaths::from_dir(temp.path().join("pico-rs"));
+
+    let mut cfg = AgentRuntimeConfig::production(runtime_paths.clone());
+    cfg.config_file_path = Some(temp.path().join("agent_config.json"));
+    cfg.main_tcp_bind = SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0));
+    cfg.manual_probe_bind = SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0));
+    cfg.enable_udp_discovery = false;
+    cfg.enable_mdns_discovery = false;
+    cfg.enable_ksni_tray = false;
+    cfg.enable_host_input_capture = false;
+    cfg.gui_launch_spec = GuiLaunchSpec {
+        program: PathBuf::from("/bin/true"),
+        args: Vec::new(),
+        env: Vec::new(),
+    };
+    cfg.swapchain_alloc_mode = SwapchainAllocMode::VulkanOrHeadless { slot_count: 3 };
+    cfg.frame_consume_mode = FrameConsumeMode::Immediate;
+    cfg.audio_backend = Some(Box::new(NullAudioBackend));
+    cfg.clipboard_backend = Some(Box::new(NullClipboardBackend));
+    cfg.tray_backend = Some(Box::new(NullTrayBackend));
+    cfg.shm_name = format!("pico-m2a-vk10-e2e-{}", std::process::id());
+
+    let agent = start_agent_runtime(cfg)
+        .await
+        .expect("启动隔离 pico-agent 运行时失败");
+    let control_tx = agent.control_tx.clone();
+    let runtime_dir = runtime_paths.base_dir().to_path_buf();
+
+    let client_handle = tokio::task::spawn_blocking(move || {
+        let prev_rt = std::env::var_os(ENV_RUNTIME_DIR);
+        let prev_sock = std::env::var_os("PICO_OPENXR_SOCKET");
+        unsafe {
+            std::env::remove_var("PICO_OPENXR_SOCKET");
+            std::env::set_var(ENV_RUNTIME_DIR, &runtime_dir);
+        }
+
+        let lib = unsafe { libloading::Library::new(&cdylib_path) }
+            .expect("加载真实 libopenxr_pico.so 失败");
+        let negotiate: libloading::Symbol<'_, pfn::NegotiateLoaderRuntimeInterface> = unsafe {
+            lib.get(b"xrNegotiateLoaderRuntimeInterface\0")
+                .expect("缺少 xrNegotiateLoaderRuntimeInterface")
+        };
+        let loader_info = NegotiateLoaderInfo {
+            struct_type: NegotiateLoaderInfo::TYPE,
+            struct_version: NegotiateLoaderInfo::VERSION,
+            struct_size: size_of::<NegotiateLoaderInfo>(),
+            min_interface_version: 1,
+            max_interface_version: CURRENT_LOADER_RUNTIME_VERSION as u32,
+            min_api_version: Version::new(1, 0, 0),
+            max_api_version: Version::new(1, 1, 0xFFFF),
+        };
+        let mut rt_req = NegotiateRuntimeRequest {
+            struct_type: NegotiateRuntimeRequest::TYPE,
+            struct_version: NegotiateRuntimeRequest::VERSION,
+            struct_size: size_of::<NegotiateRuntimeRequest>(),
+            runtime_interface_version: 0,
+            runtime_api_version: Version::new(0, 0, 0),
+            get_instance_proc_addr: None,
+        };
+        assert_eq!(
+            unsafe { negotiate(&raw const loader_info, &raw mut rt_req) },
+            XrResult::SUCCESS
+        );
+        let gipa = rt_req.get_instance_proc_addr.unwrap();
+
+        let mut raw_create_inst: Option<pfn::VoidFunction> = None;
+        assert_eq!(
+            unsafe {
+                gipa(
+                    Instance::NULL,
+                    c"xrCreateInstance".as_ptr(),
+                    &raw mut raw_create_inst,
+                )
+            },
+            XrResult::SUCCESS
+        );
+        let xr_create_instance: pfn::CreateInstance =
+            unsafe { transmute(raw_create_inst.unwrap()) };
+
+        let exts = [c"XR_KHR_vulkan_enable".as_ptr()];
+        let inst_ci = InstanceCreateInfo {
+            ty: InstanceCreateInfo::TYPE,
+            next: ptr::null(),
+            create_flags: InstanceCreateFlags::EMPTY,
+            application_info: ApplicationInfo {
+                application_name: fixed_cstr::<128>("xrizer-vk10-compat"),
+                application_version: 1,
+                engine_name: fixed_cstr::<128>("pico-rs"),
+                engine_version: 2,
+                api_version: Version::new(1, 0, 0),
+            },
+            enabled_api_layer_count: 0,
+            enabled_api_layer_names: ptr::null(),
+            enabled_extension_count: exts.len() as u32,
+            enabled_extension_names: exts.as_ptr(),
+        };
+        let mut xr_inst = Instance::NULL;
+        assert_eq!(
+            unsafe { xr_create_instance(&raw const inst_ci, &raw mut xr_inst) },
+            XrResult::SUCCESS
+        );
+
+        let load = |name: &CStr| -> pfn::VoidFunction {
+            let mut f: Option<pfn::VoidFunction> = None;
+            assert_eq!(
+                unsafe { gipa(xr_inst, name.as_ptr(), &raw mut f) },
+                XrResult::SUCCESS,
+                "加载 {name:?} 失败"
+            );
+            f.unwrap()
+        };
+
+        let xr_get_system: pfn::GetSystem = unsafe { transmute(load(c"xrGetSystem")) };
+        let xr_get_vk_reqs: pfn::GetVulkanGraphicsRequirementsKHR =
+            unsafe { transmute(load(c"xrGetVulkanGraphicsRequirementsKHR")) };
+        let xr_get_vk_inst_exts: pfn::GetVulkanInstanceExtensionsKHR =
+            unsafe { transmute(load(c"xrGetVulkanInstanceExtensionsKHR")) };
+        let xr_get_vk_dev_exts: pfn::GetVulkanDeviceExtensionsKHR =
+            unsafe { transmute(load(c"xrGetVulkanDeviceExtensionsKHR")) };
+        let xr_get_vk_phys: pfn::GetVulkanGraphicsDeviceKHR =
+            unsafe { transmute(load(c"xrGetVulkanGraphicsDeviceKHR")) };
+        let xr_create_session: pfn::CreateSession = unsafe { transmute(load(c"xrCreateSession")) };
+        let xr_create_swapchain: pfn::CreateSwapchain =
+            unsafe { transmute(load(c"xrCreateSwapchain")) };
+        let xr_enum_sc_imgs: pfn::EnumerateSwapchainImages =
+            unsafe { transmute(load(c"xrEnumerateSwapchainImages")) };
+        let xr_destroy_sc: pfn::DestroySwapchain =
+            unsafe { transmute(load(c"xrDestroySwapchain")) };
+        let xr_destroy_session: pfn::DestroySession =
+            unsafe { transmute(load(c"xrDestroySession")) };
+        let xr_destroy_instance: pfn::DestroyInstance =
+            unsafe { transmute(load(c"xrDestroyInstance")) };
+
+        let mut sys_id = SystemId::NULL;
+        let sys_info = SystemGetInfo {
+            ty: SystemGetInfo::TYPE,
+            next: ptr::null(),
+            form_factor: FormFactor::HEAD_MOUNTED_DISPLAY,
+        };
+        assert_eq!(
+            unsafe { xr_get_system(xr_inst, &raw const sys_info, &raw mut sys_id) },
+            XrResult::SUCCESS
+        );
+
+        let mut vk_reqs = GraphicsRequirementsVulkanKHR {
+            ty: GraphicsRequirementsVulkanKHR::TYPE,
+            next: ptr::null_mut(),
+            min_api_version_supported: Version::new(0, 0, 0),
+            max_api_version_supported: Version::new(0, 0, 0),
+        };
+        assert_eq!(
+            unsafe { xr_get_vk_reqs(xr_inst, sys_id, &raw mut vk_reqs) },
+            XrResult::SUCCESS
+        );
+        assert_eq!(vk_reqs.min_api_version_supported, Version::new(1, 0, 0));
+
+        // 严格复刻 xrizer::new_temporary：仅启用 xrGetVulkanInstanceExtensionsKHR 返回扩展 + VK_API_VERSION_1_0
+        let mut inst_ext_len = 0u32;
+        assert_eq!(
+            unsafe {
+                xr_get_vk_inst_exts(xr_inst, sys_id, 0, &raw mut inst_ext_len, ptr::null_mut())
+            },
+            XrResult::SUCCESS
+        );
+        let mut inst_ext_buf = vec![0 as c_char; inst_ext_len as usize];
+        assert_eq!(
+            unsafe {
+                xr_get_vk_inst_exts(
+                    xr_inst,
+                    sys_id,
+                    inst_ext_len,
+                    &raw mut inst_ext_len,
+                    inst_ext_buf.as_mut_ptr(),
+                )
+            },
+            XrResult::SUCCESS
+        );
+        let inst_ext_str = unsafe { CStr::from_ptr(inst_ext_buf.as_ptr()) }
+            .to_str()
+            .unwrap();
+        let inst_ext_cstrs: Vec<CString> = inst_ext_str
+            .split_ascii_whitespace()
+            .map(|s| CString::new(s).unwrap())
+            .collect();
+        let inst_ext_ptrs: Vec<*const c_char> = inst_ext_cstrs.iter().map(|s| s.as_ptr()).collect();
+
+        let entry = unsafe { ash::Entry::load() }.expect("加载 Vulkan Loader 失败");
+        let app_info = vk::ApplicationInfo::default()
+            .application_name(c"xrizer-vk10-compat")
+            .api_version(vk::API_VERSION_1_0);
+        let ash_inst = unsafe {
+            entry
+                .create_instance(
+                    &vk::InstanceCreateInfo::default()
+                        .application_info(&app_info)
+                        .enabled_extension_names(&inst_ext_ptrs),
+                    None,
+                )
+                .expect("创建 Vulkan 1.0 实例失败")
+        };
+
+        let mut raw_vk_phys: VkPhysicalDevice = ptr::null();
+        assert_eq!(
+            unsafe {
+                xr_get_vk_phys(
+                    xr_inst,
+                    sys_id,
+                    ash_inst.handle().as_raw() as VkInstance,
+                    &raw mut raw_vk_phys,
+                )
+            },
+            XrResult::SUCCESS
+        );
+        assert!(!raw_vk_phys.is_null());
+        let ash_phys = vk::PhysicalDevice::from_raw(raw_vk_phys as u64);
+
+        // 查询并仅启用 xrGetVulkanDeviceExtensionsKHR 返回的设备扩展
+        let mut dev_ext_len = 0u32;
+        assert_eq!(
+            unsafe {
+                xr_get_vk_dev_exts(xr_inst, sys_id, 0, &raw mut dev_ext_len, ptr::null_mut())
+            },
+            XrResult::SUCCESS
+        );
+        let mut dev_ext_buf = vec![0 as c_char; dev_ext_len as usize];
+        assert_eq!(
+            unsafe {
+                xr_get_vk_dev_exts(
+                    xr_inst,
+                    sys_id,
+                    dev_ext_len,
+                    &raw mut dev_ext_len,
+                    dev_ext_buf.as_mut_ptr(),
+                )
+            },
+            XrResult::SUCCESS
+        );
+        let dev_ext_str = unsafe { CStr::from_ptr(dev_ext_buf.as_ptr()) }
+            .to_str()
+            .unwrap();
+        let dev_ext_tokens: Vec<&str> = dev_ext_str.split_ascii_whitespace().collect();
+        assert!(dev_ext_tokens.contains(&"VK_KHR_dedicated_allocation"));
+        assert!(dev_ext_tokens.contains(&"VK_KHR_get_memory_requirements2"));
+        assert!(!dev_ext_tokens.contains(&"VK_EXT_external_memory_dma_buf"));
+        assert!(!dev_ext_tokens.contains(&"VK_EXT_image_drm_format_modifier"));
+
+        let dev_ext_cstrs: Vec<CString> = dev_ext_tokens
+            .iter()
+            .map(|s| CString::new(*s).unwrap())
+            .collect();
+        let dev_ext_ptrs: Vec<*const c_char> = dev_ext_cstrs.iter().map(|s| s.as_ptr()).collect();
+
+        let q_props = unsafe { ash_inst.get_physical_device_queue_family_properties(ash_phys) };
+        let qf_idx = q_props
+            .iter()
+            .position(|p| p.queue_flags.contains(vk::QueueFlags::GRAPHICS))
+            .expect("未找到图形队列族") as u32;
+        let q_prio = [1.0f32];
+        let q_cis = [vk::DeviceQueueCreateInfo::default()
+            .queue_family_index(qf_idx)
+            .queue_priorities(&q_prio)];
+        let ash_dev = unsafe {
+            ash_inst
+                .create_device(
+                    ash_phys,
+                    &vk::DeviceCreateInfo::default()
+                        .queue_create_infos(&q_cis)
+                        .enabled_extension_names(&dev_ext_ptrs),
+                    None,
+                )
+                .expect("使用 xrGetVulkanDeviceExtensionsKHR 清单创建 Vulkan 1.0 设备失败")
+        };
+
+        let gfx_binding = GraphicsBindingVulkanKHR {
+            ty: GraphicsBindingVulkanKHR::TYPE,
+            next: ptr::null(),
+            instance: ash_inst.handle().as_raw() as VkInstance,
+            physical_device: raw_vk_phys,
+            device: ash_dev.handle().as_raw() as VkDevice,
+            queue_family_index: qf_idx,
+            queue_index: 0,
+        };
+        let sess_ci = SessionCreateInfo {
+            ty: SessionCreateInfo::TYPE,
+            next: (&raw const gfx_binding).cast::<c_void>(),
+            create_flags: SessionCreateFlags::EMPTY,
+            system_id: sys_id,
+        };
+        let mut sess = Session::NULL;
+        assert_eq!(
+            unsafe { xr_create_session(xr_inst, &raw const sess_ci, &raw mut sess) },
+            XrResult::SUCCESS
+        );
+
+        let sc_ci = SwapchainCreateInfo {
+            ty: SwapchainCreateInfo::TYPE,
+            next: ptr::null(),
+            create_flags: SwapchainCreateFlags::EMPTY,
+            usage_flags: SwapchainUsageFlags::COLOR_ATTACHMENT | SwapchainUsageFlags::TRANSFER_DST,
+            format: vk::Format::R8G8B8A8_SRGB.as_raw() as i64,
+            sample_count: 1,
+            width: 512,
+            height: 512,
+            face_count: 1,
+            array_size: 1,
+            mip_count: 1,
+        };
+        let mut sc = Swapchain::NULL;
+        assert_eq!(
+            unsafe { xr_create_swapchain(sess, &raw const sc_ci, &raw mut sc) },
+            XrResult::SUCCESS,
+            "Vulkan 1.0 (xrizer 模式) 导入服务端 OPAQUE_FD Swapchain 必须成功"
+        );
+
+        let mut img_count = 0u32;
+        assert_eq!(
+            unsafe { xr_enum_sc_imgs(sc, 0, &raw mut img_count, ptr::null_mut()) },
+            XrResult::SUCCESS
+        );
+        assert_eq!(img_count, 3);
+        let mut sc_imgs = vec![
+            SwapchainImageVulkanKHR {
+                ty: SwapchainImageVulkanKHR::TYPE,
+                next: ptr::null_mut(),
+                image: 0,
+            };
+            img_count as usize
+        ];
+        assert_eq!(
+            unsafe {
+                xr_enum_sc_imgs(
+                    sc,
+                    img_count,
+                    &raw mut img_count,
+                    sc_imgs.as_mut_ptr().cast::<SwapchainImageBaseHeader>(),
+                )
+            },
+            XrResult::SUCCESS
+        );
+        assert!(sc_imgs.iter().all(|img| img.image != 0));
+
+        assert_eq!(unsafe { xr_destroy_sc(sc) }, XrResult::SUCCESS);
+        assert_eq!(unsafe { xr_destroy_session(sess) }, XrResult::SUCCESS);
+        assert_eq!(unsafe { xr_destroy_instance(xr_inst) }, XrResult::SUCCESS);
+
+        unsafe {
+            let _ = ash_dev.device_wait_idle();
+            ash_dev.destroy_device(None);
+            ash_inst.destroy_instance(None);
+        }
+
+        unsafe {
+            match prev_rt {
+                Some(v) => std::env::set_var(ENV_RUNTIME_DIR, v),
+                None => std::env::remove_var(ENV_RUNTIME_DIR),
+            }
+            if let Some(v) = prev_sock {
+                std::env::set_var("PICO_OPENXR_SOCKET", v);
+            }
+        }
+    });
+
+    client_handle
+        .await
+        .expect("Vulkan 1.0 xrizer 兼容客户端线程异常");
+
+    let (fd_tx, fd_rx) = oneshot::channel();
+    control_tx
+        .send(RuntimeControlCommand::QueryHeldOpenXrFds(fd_tx))
+        .await
+        .unwrap();
+    assert_eq!(fd_rx.await.unwrap(), 0, "服务端不应残留未释放的 OpenXR FD");
+
+    agent.shutdown().await;
 }

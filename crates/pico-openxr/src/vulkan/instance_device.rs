@@ -10,14 +10,13 @@ use openxr_sys::platform::{
 use openxr_sys::{GraphicsBindingVulkanKHR, Result as XrResult};
 
 use super::raw_ffi::{
-    PfnVkCreateDevice, PfnVkCreateInstance, PfnVkEnumerateDeviceExtensionProperties,
-    PfnVkEnumeratePhysicalDevices, PfnVkGetPhysicalDeviceProperties2,
-    REQUIRED_VK_DEVICE_EXTENSIONS, REQUIRED_VK_INSTANCE_EXTENSIONS, VK_MAX_EXTENSION_NAME_SIZE,
-    VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU, VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO,
-    VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO, VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ID_PROPERTIES,
+    PfnVkCreateDevice, PfnVkCreateInstance, PfnVkEnumeratePhysicalDevices,
+    PfnVkGetPhysicalDeviceProperties2, REQUIRED_VK_DEVICE_EXTENSIONS,
+    REQUIRED_VK_INSTANCE_EXTENSIONS, VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU,
+    VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO, VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO,
+    VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ID_PROPERTIES,
     VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2, VK_SUCCESS, VkDeviceCreateInfoRaw,
-    VkExtensionPropertiesRaw, VkInstanceCreateInfoRaw, VkPhysicalDeviceIDProperties,
-    VkPhysicalDeviceProperties2Buf,
+    VkInstanceCreateInfoRaw, VkPhysicalDeviceIDProperties, VkPhysicalDeviceProperties2Buf,
 };
 
 /// 动态加载的 `libvulkan.so.1` RAII 句柄（仅在 v1 路径未提供 `pfnGetInstanceProcAddr` 时按需加载）。
@@ -158,7 +157,8 @@ pub unsafe fn create_vulkan_instance_injected(
 }
 
 /// `xrCreateVulkanDeviceKHR` 核心实现：浅拷贝调用方 `VkDeviceCreateInfo`（完整保留 `pNext` 与其他字段），
-/// 注入去重后的外部显存/信号量设备扩展（以及设备实际支持的 DMA-BUF / DRM modifier 可选扩展）后调用 `vkCreateDevice`。
+/// 注入去重后的外部显存/专用分配/信号量设备扩展（与 Monado / WiVRn 及 Proton `winevulkan` / `xrizer` 对齐，
+/// 不注入 `VK_EXT_external_memory_dma_buf` / `VK_EXT_image_drm_format_modifier`）后调用 `vkCreateDevice`。
 ///
 /// # Safety
 /// `raw_create_info` 必须指向有效的 `VkDeviceCreateInfo`。
@@ -182,30 +182,11 @@ pub unsafe fn create_vulkan_device_injected(
         return Err(XrResult::ERROR_VALIDATION_FAILURE);
     }
 
-    let supported_exts =
-        unsafe { query_supported_device_extensions(gipa, vk_instance, physical_device) };
-    let extensions_to_inject: Vec<&CStr> = REQUIRED_VK_DEVICE_EXTENSIONS
-        .iter()
-        .copied()
-        .filter(|ext| {
-            let bytes = ext.to_bytes();
-            let is_optional = bytes == b"VK_EXT_external_memory_dma_buf"
-                || bytes == b"VK_EXT_image_drm_format_modifier";
-            if !is_optional {
-                return true;
-            }
-            match &supported_exts {
-                Some(set) => set.contains(bytes),
-                None => true,
-            }
-        })
-        .collect();
-
     let merged_exts = unsafe {
         merge_vulkan_extensions(
             orig.pp_enabled_extension_names,
             orig.enabled_extension_count,
-            &extensions_to_inject,
+            REQUIRED_VK_DEVICE_EXTENSIONS,
         )?
     };
 
@@ -235,76 +216,6 @@ pub unsafe fn create_vulkan_device_injected(
         )
     };
     Ok((out_device, vk_res))
-}
-
-unsafe fn query_supported_device_extensions(
-    gipa: VkGetInstanceProcAddr,
-    vk_instance: VkInstance,
-    physical_device: VkPhysicalDevice,
-) -> Option<HashSet<Vec<u8>>> {
-    if vk_instance.is_null() || physical_device.is_null() {
-        return None;
-    }
-    let raw_enum = unsafe {
-        gipa(
-            vk_instance,
-            c"vkEnumerateDeviceExtensionProperties".as_ptr(),
-        )
-    }?;
-    // SAFETY: `vkEnumerateDeviceExtensionProperties` C ABI 签名固定。
-    let enum_exts: PfnVkEnumerateDeviceExtensionProperties = unsafe { transmute(raw_enum) };
-
-    let mut count = 0u32;
-    if unsafe {
-        enum_exts(
-            physical_device,
-            ptr::null(),
-            &raw mut count,
-            ptr::null_mut(),
-        )
-    } != VK_SUCCESS
-        || count == 0
-    {
-        return None;
-    }
-    let mut props = vec![
-        VkExtensionPropertiesRaw {
-            extension_name: [0; VK_MAX_EXTENSION_NAME_SIZE],
-            spec_version: 0,
-        };
-        count as usize
-    ];
-    if unsafe {
-        enum_exts(
-            physical_device,
-            ptr::null(),
-            &raw mut count,
-            props.as_mut_ptr(),
-        )
-    } != VK_SUCCESS
-        || count == 0
-    {
-        return None;
-    }
-    props.truncate(count as usize);
-
-    let mut set = HashSet::with_capacity(props.len());
-    for p in &props {
-        let raw_bytes: &[u8] = unsafe {
-            std::slice::from_raw_parts(
-                p.extension_name.as_ptr().cast::<u8>(),
-                p.extension_name.len(),
-            )
-        };
-        let len = raw_bytes
-            .iter()
-            .position(|&b| b == 0)
-            .unwrap_or(raw_bytes.len());
-        if len > 0 {
-            set.insert(raw_bytes[..len].to_vec());
-        }
-    }
-    if set.is_empty() { None } else { Some(set) }
 }
 
 /// 在给定 `VkInstance` 上枚举物理设备，优先选择独立 GPU，并返回其 `deviceUUID`。
@@ -383,8 +294,9 @@ unsafe fn query_physical_device_type_and_uuid(
     if vk_instance.is_null() || physical_device.is_null() {
         return None;
     }
-    let raw_fn = unsafe { gipa(vk_instance, c"vkGetPhysicalDeviceProperties2".as_ptr()) }
-        .or_else(|| unsafe { gipa(vk_instance, c"vkGetPhysicalDeviceProperties2KHR".as_ptr()) })?;
+    // 优先使用 KHR 入口以完整兼容 Vulkan 1.0 实例（如 xrizer 临时设备），再回落 1.1 核心入口。
+    let raw_fn = unsafe { gipa(vk_instance, c"vkGetPhysicalDeviceProperties2KHR".as_ptr()) }
+        .or_else(|| unsafe { gipa(vk_instance, c"vkGetPhysicalDeviceProperties2".as_ptr()) })?;
     // SAFETY: 签名对齐 `vkGetPhysicalDeviceProperties2`。
     let get_props2: PfnVkGetPhysicalDeviceProperties2 = unsafe { transmute(raw_fn) };
 

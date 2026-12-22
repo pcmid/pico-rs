@@ -31,20 +31,22 @@ use crate::harness::{
     ScopedTempDir, copy_name, count_open_fds, load_fn, make_sealed_dummy_fd, negotiate_gipa,
 };
 use crate::vulkan_fd_import::{
-    TestVkBaseIn, TestVkImportMemFd, TestVkMemAllocInfo, TestVkMemReqs, test_vk_bind_image_memory,
-    test_vk_create_inst, test_vk_destroy_image, test_vk_free_memory,
+    TestVkBaseIn, TestVkDedicatedAllocInfo, TestVkImportMemFd, TestVkMemAllocInfo, TestVkMemReqs,
+    test_vk_bind_image_memory, test_vk_create_inst, test_vk_destroy_image, test_vk_free_memory,
 };
 
-static VK2_FD_PROPS_BITS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+static VK2_IMAGE_MEM_REQS_BITS: std::sync::atomic::AtomicU32 =
+    std::sync::atomic::AtomicU32::new(0b111);
 static VK2_LAST_SELECTED_MEM_TYPE: std::sync::atomic::AtomicU32 =
     std::sync::atomic::AtomicU32::new(u32::MAX);
 static VK2_LAST_TILING: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(-1);
 static VK2_LAST_HANDLE_TYPE: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 static VK2_LAST_ARRAY_LAYERS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 static VK2_LAST_SAMPLES: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
-static VK2_LAST_ARRAY_PITCH: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 static VK2_LAST_HAS_DRM_INFO: AtomicBool = AtomicBool::new(false);
+static VK2_LAST_HAS_DEDICATED_INFO: AtomicBool = AtomicBool::new(false);
 static VK2_FD_PROPS_CALLS: AtomicUsize = AtomicUsize::new(0);
+static VK2_SRV_SEND_DRM_MODIFIER: AtomicBool = AtomicBool::new(false);
 
 #[repr(C)]
 struct TestVkExtent3D {
@@ -77,24 +79,6 @@ struct TestVkExternalMemImageCi {
     s_type: i32,
     p_next: *const c_void,
     handle_types: u32,
-}
-
-#[repr(C)]
-struct TestVkSubresourceLayout {
-    offset: u64,
-    size: u64,
-    row_pitch: u64,
-    array_pitch: u64,
-    depth_pitch: u64,
-}
-
-#[repr(C)]
-struct TestVkDrmModifierExplicitCi {
-    s_type: i32,
-    p_next: *const c_void,
-    drm_format_modifier: u64,
-    plane_count: u32,
-    p_plane_layouts: *const TestVkSubresourceLayout,
 }
 
 #[repr(C)]
@@ -132,12 +116,12 @@ unsafe extern "system" fn test_vk2_get_phys_mem_props(
 ) {
     unsafe {
         (*props).memory_type_count = 3;
-        // type 0: DEVICE_LOCAL（但不被 DMA-BUF FD 支持）
+        // type 0: 非 DEVICE_LOCAL
         (*props).memory_types[0] = TestVkMemoryType {
-            property_flags: 0x1,
+            property_flags: 0x2,
             heap_index: 0,
         };
-        // type 1: DEVICE_LOCAL（支持 DMA-BUF FD 导入）
+        // type 1: DEVICE_LOCAL（首选显存类型）
         (*props).memory_types[1] = TestVkMemoryType {
             property_flags: 0x1,
             heap_index: 0,
@@ -161,7 +145,6 @@ unsafe extern "system" fn test_vk2_create_image(
     VK2_LAST_ARRAY_LAYERS.store(ci.array_layers, Ordering::Relaxed);
     VK2_LAST_SAMPLES.store(ci.samples, Ordering::Relaxed);
     VK2_LAST_HAS_DRM_INFO.store(false, Ordering::Relaxed);
-    VK2_LAST_ARRAY_PITCH.store(0, Ordering::Relaxed);
     VK2_LAST_HANDLE_TYPE.store(0, Ordering::Relaxed);
 
     let mut next = ci.p_next;
@@ -171,11 +154,7 @@ unsafe extern "system" fn test_vk2_create_image(
             let ext = unsafe { &*next.cast::<TestVkExternalMemImageCi>() };
             VK2_LAST_HANDLE_TYPE.store(ext.handle_types, Ordering::Relaxed);
         } else if base.s_type == 1_000_158_004 {
-            let drm = unsafe { &*next.cast::<TestVkDrmModifierExplicitCi>() };
             VK2_LAST_HAS_DRM_INFO.store(true, Ordering::Relaxed);
-            assert!(drm.plane_count >= 1 && !drm.p_plane_layouts.is_null());
-            let layout = unsafe { &*drm.p_plane_layouts };
-            VK2_LAST_ARRAY_PITCH.store(layout.array_pitch, Ordering::Relaxed);
         }
         next = base.p_next;
     }
@@ -192,25 +171,20 @@ unsafe extern "system" fn test_vk2_get_image_mem_reqs(
     unsafe {
         (*reqs).size = 4096;
         (*reqs).alignment = 256;
-        // type 0, 1, 2 均兼容图像本身
-        (*reqs).memory_type_bits = 0b111;
+        (*reqs).memory_type_bits = VK2_IMAGE_MEM_REQS_BITS.load(Ordering::Relaxed);
     }
 }
 
 unsafe extern "system" fn test_vk2_get_mem_fd_props(
     _dev: VkDevice,
-    handle_type: u32,
+    _handle_type: u32,
     _fd: c_int,
-    props: *mut TestVkMemFdProps,
+    _props: *mut TestVkMemFdProps,
 ) -> VkResult {
-    // 严格遵守 Vulkan 规范：不得对 OPAQUE_FD (0x1) 调用 vkGetMemoryFdPropertiesKHR
-    assert_eq!(handle_type, 0x0000_0200);
+    // 严格遵守 Vulkan 规范 VUID-vkGetMemoryFdPropertiesKHR-handleType-00674：
+    // 统一走 OPAQUE_FD 后不得再调用 vkGetMemoryFdPropertiesKHR
     VK2_FD_PROPS_CALLS.fetch_add(1, Ordering::Relaxed);
-    unsafe {
-        assert_eq!((*props).s_type, 1_000_074_001);
-        (*props).memory_type_bits = VK2_FD_PROPS_BITS.load(Ordering::Relaxed);
-    }
-    0
+    panic!("OPAQUE_FD 路径严禁调用 vkGetMemoryFdPropertiesKHR");
 }
 
 unsafe extern "system" fn test_vk2_allocate_memory(
@@ -222,6 +196,14 @@ unsafe extern "system" fn test_vk2_allocate_memory(
     let info = unsafe { &*ai };
     VK2_LAST_SELECTED_MEM_TYPE.store(info.memory_type_index, Ordering::Relaxed);
     let import = unsafe { &*info.p_next.cast::<TestVkImportMemFd>() };
+    assert_eq!(import.handle_type, 0x0000_0001);
+    let has_dedicated = if !import.p_next.is_null() {
+        let ded = unsafe { &*import.p_next.cast::<TestVkDedicatedAllocInfo>() };
+        ded.s_type == 1_000_127_001 && ded.image == 0x7100_0001 && ded.buffer == 0
+    } else {
+        false
+    };
+    VK2_LAST_HAS_DEDICATED_INFO.store(has_dedicated, Ordering::Relaxed);
     let rc = unsafe { libc::close(import.fd) };
     assert_eq!(rc, 0);
     unsafe { *out_mem = 0x8100_0001 };
@@ -369,13 +351,16 @@ pub(crate) fn verify_vulkan_fd_properties_array_pitch_and_msaa_constraints(basel
                     let row_pitch = r.width * 4;
                     let mem_size =
                         u64::from(row_pitch) * u64::from(r.height) * u64::from(r.array_size.max(1));
+                    let drm_format_modifier = VK2_SRV_SEND_DRM_MODIFIER
+                        .load(Ordering::Relaxed)
+                        .then_some(0);
                     let images = vec![ImportedGpuImageDesc {
                         width: r.width,
                         height: r.height,
                         format: r.format,
                         memory_size: mem_size,
                         row_pitch,
-                        drm_format_modifier: Some(0),
+                        drm_format_modifier,
                     }];
                     let fd = make_sealed_dummy_fd("vk-props-img");
                     send_render_response(
@@ -518,9 +503,11 @@ pub(crate) fn verify_vulkan_fd_properties_array_pitch_and_msaa_constraints(basel
         XrResult::SUCCESS
     );
 
-    // 1) array_size = 2，低位 type 0 (DEVICE_LOCAL) 不在 fd_props.memory_type_bits (0b110) 中：
-    //    必须选中交集内的合法 DEVICE_LOCAL type 1，且 array_pitch == row_pitch * height
-    VK2_FD_PROPS_BITS.store(0b110, Ordering::Relaxed);
+    // 1) array_size = 2，type 1 为唯一 DEVICE_LOCAL：
+    //    统一走 VK_IMAGE_TILING_OPTIMAL (0) + OPAQUE_FD (0x1)，不附加 DRM modifier pNext，
+    //    附带 VkMemoryDedicatedAllocateInfo，且绝不调用 vkGetMemoryFdPropertiesKHR
+    VK2_SRV_SEND_DRM_MODIFIER.store(false, Ordering::Relaxed);
+    VK2_IMAGE_MEM_REQS_BITS.store(0b111, Ordering::Relaxed);
     VK2_FD_PROPS_CALLS.store(0, Ordering::Relaxed);
     let sc_stereo_ci = SwapchainCreateInfo {
         ty: SwapchainCreateInfo::TYPE,
@@ -540,22 +527,19 @@ pub(crate) fn verify_vulkan_fd_properties_array_pitch_and_msaa_constraints(basel
         unsafe { create_sc(sess, &raw const sc_stereo_ci, &raw mut sc1) },
         XrResult::SUCCESS
     );
-    assert_eq!(VK2_FD_PROPS_CALLS.load(Ordering::Relaxed), 1);
+    assert_eq!(VK2_FD_PROPS_CALLS.load(Ordering::Relaxed), 0);
     assert_eq!(VK2_LAST_SELECTED_MEM_TYPE.load(Ordering::Relaxed), 1);
     assert_eq!(VK2_LAST_ARRAY_LAYERS.load(Ordering::Relaxed), 2);
-    assert_eq!(VK2_LAST_TILING.load(Ordering::Relaxed), 1_000_158_000);
-    assert_eq!(VK2_LAST_HANDLE_TYPE.load(Ordering::Relaxed), 0x0000_0200);
-    assert!(VK2_LAST_HAS_DRM_INFO.load(Ordering::Relaxed));
-    assert_eq!(
-        VK2_LAST_ARRAY_PITCH.load(Ordering::Relaxed),
-        u64::from(256u32 * 4) * u64::from(128u32)
-    );
+    assert_eq!(VK2_LAST_TILING.load(Ordering::Relaxed), 0);
+    assert_eq!(VK2_LAST_HANDLE_TYPE.load(Ordering::Relaxed), 0x0000_0001);
+    assert!(!VK2_LAST_HAS_DRM_INFO.load(Ordering::Relaxed));
+    assert!(VK2_LAST_HAS_DEDICATED_INFO.load(Ordering::Relaxed));
     assert_eq!(unsafe { destroy_sc(sc1) }, XrResult::SUCCESS);
 
-    // 2) fd_props.memory_type_bits 与 reqs.memory_type_bits 交集为空 (0b1000 & 0b111 == 0)：
+    // 2) reqs.memory_type_bits 无兼容内存类型 (0)：
     //    必须报错返回 ERROR_RUNTIME_FAILURE 且零 FD 泄漏
-    let fds_before_empty_intersect = count_open_fds();
-    VK2_FD_PROPS_BITS.store(0b1000, Ordering::Relaxed);
+    let fds_before_no_mem_type = count_open_fds();
+    VK2_IMAGE_MEM_REQS_BITS.store(0, Ordering::Relaxed);
     let mut sc_fail = Swapchain::NULL;
     assert_eq!(
         unsafe { create_sc(sess, &raw const sc_stereo_ci, &raw mut sc_fail) },
@@ -563,14 +547,29 @@ pub(crate) fn verify_vulkan_fd_properties_array_pitch_and_msaa_constraints(basel
     );
     assert_eq!(
         count_open_fds(),
-        fds_before_empty_intersect,
-        "memoryTypeBits 交集为空失败路径绝不能泄漏 FD"
+        fds_before_no_mem_type,
+        "无可用 memoryTypeBits 失败路径绝不能泄漏 FD"
     );
 
-    // 3) sample_count = 4 (> 1)：自动避开禁止多重采样的 VK_IMAGE_TILING_DRM_FORMAT_MODIFIER_EXT，
-    //    走 VK_IMAGE_TILING_OPTIMAL (0) + OPAQUE_FD (0x1)，且不附加 DRM modifier pNext
-    VK2_FD_PROPS_BITS.store(0b111, Ordering::Relaxed);
-    let calls_before_msaa = VK2_FD_PROPS_CALLS.load(Ordering::Relaxed);
+    // 3) 若服务端意外下发带 drm_format_modifier: Some(...) 的 DMA-BUF 描述：
+    //    客户端未启用 DMA-BUF / DRM modifier 扩展，必须直接拒绝且零 FD 泄漏
+    VK2_IMAGE_MEM_REQS_BITS.store(0b111, Ordering::Relaxed);
+    VK2_SRV_SEND_DRM_MODIFIER.store(true, Ordering::Relaxed);
+    let fds_before_unexpected_drm = count_open_fds();
+    let mut sc_unexpected_drm = Swapchain::NULL;
+    assert_eq!(
+        unsafe { create_sc(sess, &raw const sc_stereo_ci, &raw mut sc_unexpected_drm) },
+        XrResult::ERROR_RUNTIME_FAILURE
+    );
+    assert_eq!(
+        count_open_fds(),
+        fds_before_unexpected_drm,
+        "拒绝意外的 drm_format_modifier 描述时绝不能泄漏 FD"
+    );
+    VK2_SRV_SEND_DRM_MODIFIER.store(false, Ordering::Relaxed);
+
+    // 4) sample_count = 4 (> 1)：同样走 VK_IMAGE_TILING_OPTIMAL (0) + OPAQUE_FD (0x1)，
+    //    附带 VkMemoryDedicatedAllocateInfo，且不调用 vkGetMemoryFdPropertiesKHR
     let sc_msaa_ci = SwapchainCreateInfo {
         sample_count: 4,
         array_size: 1,
@@ -585,9 +584,10 @@ pub(crate) fn verify_vulkan_fd_properties_array_pitch_and_msaa_constraints(basel
     assert_eq!(VK2_LAST_TILING.load(Ordering::Relaxed), 0);
     assert_eq!(VK2_LAST_HANDLE_TYPE.load(Ordering::Relaxed), 0x0000_0001);
     assert!(!VK2_LAST_HAS_DRM_INFO.load(Ordering::Relaxed));
+    assert!(VK2_LAST_HAS_DEDICATED_INFO.load(Ordering::Relaxed));
     assert_eq!(
         VK2_FD_PROPS_CALLS.load(Ordering::Relaxed),
-        calls_before_msaa,
+        0,
         "OPAQUE_FD 路径不应调用 vkGetMemoryFdPropertiesKHR"
     );
     assert_eq!(unsafe { destroy_sc(sc_msaa) }, XrResult::SUCCESS);

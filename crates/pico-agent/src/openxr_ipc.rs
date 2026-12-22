@@ -23,7 +23,7 @@ use crate::gpu_vulkan::VulkanSwapchainImages;
 /// 服务端 Swapchain 分配模式：
 /// - `MetadataOnly`：M1 纯元数据槽位模式（不附带 GPU FD）；
 /// - `HeadlessGpuFd`：无头 Vulkan / 外部内存 FD 模式（服务端单向分配每个槽位的独立 `memfd` 图像句柄与可选同步信号量 FD，经 `SCM_RIGHTS` 下发给客户端导入）；
-/// - `VulkanOrHeadless`：M2 生产模式——按客户端 `vulkan_device_uuid` 匹配跨厂商物理 GPU 分配真实 DMA-BUF / Opaque FD 3 槽 Swapchain；全零 UUID 无头测试环境安全保持纯元数据兜底。
+/// - `VulkanOrHeadless`：M2 生产模式——按客户端 `vulkan_device_uuid` 匹配跨厂商物理 GPU 分配真实 `OPAQUE_FD` 3 槽 Swapchain；全零 UUID 无头测试环境安全保持纯元数据兜底。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SwapchainAllocMode {
     MetadataOnly {
@@ -137,7 +137,7 @@ pub fn allocate_swapchain_backing(
                     format,
                     memory_size: alloc_bytes,
                     row_pitch,
-                    drm_format_modifier: Some(0),
+                    drm_format_modifier: None,
                 });
             }
 

@@ -2,9 +2,9 @@
 //!
 //! 设计红线：
 //! - 严禁按显卡型号或厂商硬编码，全部能力经 Vulkan 扩展与 `vkGetPhysicalDevice*` 动态探测；
-//! - OpenXR Swapchain 在 `sample_count == 1 && array_size == 1` 且物理设备/格式支持时优先采用
-//!   `VK_IMAGE_TILING_DRM_FORMAT_MODIFIER_EXT` + `VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT`；
-//!   遇 MSAA、多图层或设备不支持 DRM Modifier 时自动回退 `VK_IMAGE_TILING_OPTIMAL` + `OPAQUE_FD_BIT_KHR`；
+//! - OpenXR Swapchain 统一采用 `VK_IMAGE_TILING_OPTIMAL` + `VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD_BIT_KHR`
+//!   导出并下发 `drm_format_modifier: None`（与 Monado / WiVRn 及 Proton `winevulkan` / `xrizer` 对齐）；
+//!   桌面捕获（Wayland screencopy / PipeWire）继续保留独立的单平面 DRM Modifier DMA-BUF 导出与导入路径；
 //! - 不强开 Vulkan 1.2 `timelineSemaphore` feature，帧同步统一使用二值信号量与 `SYNC_FD`。
 
 mod context;

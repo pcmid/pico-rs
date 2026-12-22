@@ -17,23 +17,23 @@ pub const REQUIRED_VK_INSTANCE_EXTENSIONS: &[&CStr] = &[
 ];
 
 pub const REQUIRED_VK_DEVICE_EXTENSIONS: &[&CStr] = &[
+    c"VK_KHR_dedicated_allocation",
+    c"VK_KHR_get_memory_requirements2",
     c"VK_KHR_external_memory",
     c"VK_KHR_external_memory_fd",
-    c"VK_EXT_external_memory_dma_buf",
-    c"VK_EXT_image_drm_format_modifier",
     c"VK_KHR_external_semaphore",
     c"VK_KHR_external_semaphore_fd",
 ];
 
 pub const REQUIRED_VK_INSTANCE_EXTENSIONS_STR: &str = "VK_KHR_get_physical_device_properties2 VK_KHR_external_memory_capabilities VK_KHR_external_semaphore_capabilities";
 
-pub const REQUIRED_VK_DEVICE_EXTENSIONS_STR: &str = "VK_KHR_external_memory VK_KHR_external_memory_fd VK_EXT_external_memory_dma_buf VK_EXT_image_drm_format_modifier VK_KHR_external_semaphore VK_KHR_external_semaphore_fd";
+pub const REQUIRED_VK_DEVICE_EXTENSIONS_STR: &str = "VK_KHR_dedicated_allocation VK_KHR_get_memory_requirements2 VK_KHR_external_memory VK_KHR_external_memory_fd VK_KHR_external_semaphore VK_KHR_external_semaphore_fd";
 
 pub fn default_vulkan_graphics_requirements() -> GraphicsRequirementsVulkanKHR {
     GraphicsRequirementsVulkanKHR {
         ty: GraphicsRequirementsVulkanKHR::TYPE,
         next: ptr::null_mut(),
-        min_api_version_supported: Version::new(1, 1, 0),
+        min_api_version_supported: Version::new(1, 0, 0),
         max_api_version_supported: Version::new(1, 4, 0xFFFF),
     }
 }
@@ -55,23 +55,18 @@ pub(super) const VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2: i32 = 1_000_059
 pub(super) const VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ID_PROPERTIES: i32 = 1_000_071_004;
 pub(super) const VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_IMAGE_CREATE_INFO: i32 = 1_000_072_001;
 pub(super) const VK_STRUCTURE_TYPE_IMPORT_MEMORY_FD_INFO_KHR: i32 = 1_000_074_000;
-pub(super) const VK_STRUCTURE_TYPE_MEMORY_FD_PROPERTIES_KHR: i32 = 1_000_074_001;
 pub(super) const VK_STRUCTURE_TYPE_EXPORT_SEMAPHORE_CREATE_INFO: i32 = 1_000_077_000;
 pub(super) const VK_STRUCTURE_TYPE_IMPORT_SEMAPHORE_FD_INFO_KHR: i32 = 1_000_079_000;
 pub(super) const VK_STRUCTURE_TYPE_SEMAPHORE_GET_FD_INFO_KHR: i32 = 1_000_079_001;
 pub(super) const VK_STRUCTURE_TYPE_MEMORY_DEDICATED_ALLOCATE_INFO: i32 = 1_000_127_001;
-pub(super) const VK_STRUCTURE_TYPE_IMAGE_DRM_FORMAT_MODIFIER_EXPLICIT_CREATE_INFO_EXT: i32 =
-    1_000_158_004;
 
 pub(super) const VK_IMAGE_TYPE_2D: i32 = 1;
 pub(super) const VK_IMAGE_TILING_OPTIMAL: i32 = 0;
-pub(super) const VK_IMAGE_TILING_DRM_FORMAT_MODIFIER_EXT: i32 = 1_000_158_000;
 pub(super) const VK_SHARING_MODE_EXCLUSIVE: i32 = 0;
 pub(super) const VK_IMAGE_LAYOUT_UNDEFINED: i32 = 0;
 pub(super) const VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU: i32 = 2;
 
 pub(super) const VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD_BIT_KHR: u32 = 0x0000_0001;
-pub(super) const VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT: u32 = 0x0000_0200;
 pub(super) const VK_EXTERNAL_SEMAPHORE_HANDLE_TYPE_OPAQUE_FD_BIT_KHR: u32 = 0x0000_0001;
 pub(super) const VK_EXTERNAL_SEMAPHORE_HANDLE_TYPE_SYNC_FD_BIT_KHR: u32 = 0x0000_0010;
 pub(super) const VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT: u32 = 0x0000_0001;
@@ -117,15 +112,6 @@ pub struct VkDeviceCreateInfoRaw {
     pub p_enabled_features: *const c_void,
 }
 
-pub(super) const VK_MAX_EXTENSION_NAME_SIZE: usize = 256;
-
-#[repr(C)]
-#[derive(Clone, Copy)]
-pub struct VkExtensionPropertiesRaw {
-    pub extension_name: [c_char; VK_MAX_EXTENSION_NAME_SIZE],
-    pub spec_version: u32,
-}
-
 #[repr(C)]
 #[derive(Clone, Copy, Default)]
 pub(super) struct VkExtent3D {
@@ -163,26 +149,6 @@ pub(super) struct VkExternalMemoryImageCreateInfo {
 }
 
 #[repr(C)]
-#[derive(Clone, Copy)]
-pub(super) struct VkSubresourceLayout {
-    pub(super) offset: VkDeviceSize,
-    pub(super) size: VkDeviceSize,
-    pub(super) row_pitch: VkDeviceSize,
-    pub(super) array_pitch: VkDeviceSize,
-    pub(super) depth_pitch: VkDeviceSize,
-}
-
-#[repr(C)]
-#[derive(Clone, Copy)]
-pub(super) struct VkImageDrmFormatModifierExplicitCreateInfoEXT {
-    pub(super) s_type: i32,
-    pub(super) p_next: *const c_void,
-    pub(super) drm_format_modifier: u64,
-    pub(super) drm_format_modifier_plane_count: u32,
-    pub(super) p_plane_layouts: *const VkSubresourceLayout,
-}
-
-#[repr(C)]
 #[derive(Clone, Copy, Default)]
 pub(super) struct VkMemoryRequirements {
     pub(super) size: VkDeviceSize,
@@ -206,14 +172,6 @@ pub(super) struct VkImportMemoryFdInfoKHR {
     pub(super) p_next: *const c_void,
     pub(super) handle_type: u32,
     pub(super) fd: c_int,
-}
-
-#[repr(C)]
-#[derive(Clone, Copy)]
-pub(super) struct VkMemoryFdPropertiesKHR {
-    pub(super) s_type: i32,
-    pub(super) p_next: *mut c_void,
-    pub(super) memory_type_bits: u32,
 }
 
 #[repr(C)]
@@ -347,13 +305,6 @@ pub(super) type PfnVkCreateDevice = unsafe extern "system" fn(
 pub(super) type PfnVkEnumeratePhysicalDevices =
     unsafe extern "system" fn(VkInstance, *mut u32, *mut VkPhysicalDevice) -> VkResult;
 
-pub(super) type PfnVkEnumerateDeviceExtensionProperties = unsafe extern "system" fn(
-    VkPhysicalDevice,
-    *const c_char,
-    *mut u32,
-    *mut VkExtensionPropertiesRaw,
-) -> VkResult;
-
 pub(super) type PfnVkGetPhysicalDeviceProperties2 =
     unsafe extern "system" fn(VkPhysicalDevice, *mut VkPhysicalDeviceProperties2Buf);
 
@@ -425,6 +376,3 @@ pub(super) type PfnVkResetFences =
 
 pub(super) type PfnVkWaitForFences =
     unsafe extern "system" fn(VkDevice, u32, *const VkFence, u32, u64) -> VkResult;
-
-pub(super) type PfnVkGetMemoryFdPropertiesKHR =
-    unsafe extern "system" fn(VkDevice, u32, c_int, *mut VkMemoryFdPropertiesKHR) -> VkResult;

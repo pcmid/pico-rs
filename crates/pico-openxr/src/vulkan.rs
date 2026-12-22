@@ -18,8 +18,8 @@ pub use self::instance_device::{
 pub use self::raw_ffi::{
     REQUIRED_VK_DEVICE_EXTENSIONS, REQUIRED_VK_DEVICE_EXTENSIONS_STR,
     REQUIRED_VK_INSTANCE_EXTENSIONS, REQUIRED_VK_INSTANCE_EXTENSIONS_STR, VK_SUCCESS, VkBuffer,
-    VkDeviceCreateInfoRaw, VkDeviceMemory, VkDeviceSize, VkExtensionPropertiesRaw, VkFence,
-    VkInstanceCreateInfoRaw, VkQueue, VkSemaphore, default_vulkan_graphics_requirements,
+    VkDeviceCreateInfoRaw, VkDeviceMemory, VkDeviceSize, VkFence, VkInstanceCreateInfoRaw, VkQueue,
+    VkSemaphore, default_vulkan_graphics_requirements,
 };
 pub(crate) use self::swapchain_import::{
     ImportedSwapchainBacking, import_server_swapchain_backing,

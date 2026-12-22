@@ -16,7 +16,7 @@ fn four_state_swapchain_multiframe_invalid_order_and_zero_fd_leak() {
 
     // 额外验证真实 Vulkan 外部内存 FD 导入路径（含成功接管关闭与中途失败回滚，均严格零 FD 泄漏）
     vulkan_fd_import::verify_vulkan_fd_import_and_rollback_zero_leak(baseline_fds);
-    // 额外验证 vkGetMemoryFdPropertiesKHR 交集过滤、array_size=2 array_pitch 与 sample_count>1 规范约束
+    // 额外验证统一 OPAQUE_FD 导入约束（array_size=2 / sample_count>1 / 拒收意外 drm_format_modifier / 禁调 vkGetMemoryFdPropertiesKHR）
     vulkan_fd_props_msaa::verify_vulkan_fd_properties_array_pitch_and_msaa_constraints(
         baseline_fds,
     );

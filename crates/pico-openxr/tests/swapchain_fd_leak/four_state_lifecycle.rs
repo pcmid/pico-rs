@@ -108,7 +108,7 @@ pub(crate) fn run_four_state_swapchain_lifecycle() {
                             format: r.format,
                             memory_size: u64::from(r.width) * u64::from(r.height) * 4,
                             row_pitch: r.width * 4,
-                            drm_format_modifier: Some(0),
+                            drm_format_modifier: None,
                         };
                         3
                     ];

@@ -56,9 +56,17 @@ pub(crate) struct TestVkMemAllocInfo {
 #[repr(C)]
 pub(crate) struct TestVkImportMemFd {
     s_type: i32,
-    p_next: *const c_void,
-    handle_type: u32,
+    pub(crate) p_next: *const c_void,
+    pub(crate) handle_type: u32,
     pub(crate) fd: c_int,
+}
+
+#[repr(C)]
+pub(crate) struct TestVkDedicatedAllocInfo {
+    pub(crate) s_type: i32,
+    pub(crate) p_next: *const c_void,
+    pub(crate) image: u64,
+    pub(crate) buffer: u64,
 }
 
 #[repr(C)]
@@ -149,6 +157,15 @@ unsafe extern "system" fn test_vk_allocate_memory(
     let base = unsafe { &*info.p_next.cast::<TestVkBaseIn>() };
     assert_eq!(base.s_type, 1_000_074_000); // VK_STRUCTURE_TYPE_IMPORT_MEMORY_FD_INFO_KHR
     let import = unsafe { &*info.p_next.cast::<TestVkImportMemFd>() };
+    assert_eq!(
+        import.handle_type, 0x0000_0001,
+        "OpenXR Swapchain 导入必须走 OPAQUE_FD_BIT_KHR"
+    );
+    assert!(!import.p_next.is_null());
+    let dedicated = unsafe { &*import.p_next.cast::<TestVkDedicatedAllocInfo>() };
+    assert_eq!(dedicated.s_type, 1_000_127_001);
+    assert_ne!(dedicated.image, 0);
+    assert_eq!(dedicated.buffer, 0);
     // 按 Vulkan 规范：返回 VK_SUCCESS 时驱动接管 FD 所有权并负责后续关闭
     let rc = unsafe { libc::close(import.fd) };
     assert_eq!(rc, 0, "模拟 Vulkan 驱动接管并关闭导入 FD 失败");
@@ -358,7 +375,7 @@ pub(crate) fn verify_vulkan_fd_import_and_rollback_zero_leak(baseline_fds: usize
                             format: r.format,
                             memory_size: 4096,
                             row_pitch: r.width * 4,
-                            drm_format_modifier: Some(0),
+                            drm_format_modifier: None,
                         };
                         2
                     ];

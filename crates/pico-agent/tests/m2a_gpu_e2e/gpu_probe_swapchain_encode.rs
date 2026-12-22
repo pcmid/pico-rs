@@ -108,11 +108,11 @@ fn real_host_physical_display_and_nvenc_guid_probe() {
 }
 
 // =============================================================================
-// 测试 2：跨厂商 3 槽 Swapchain DRM Modifier DMA-BUF 优先 + 多图层/MSAA OpaqueFD 回退
+// 测试 2：跨厂商 3 槽 OpenXR Swapchain 统一 OPAQUE_FD 导出 + 桌面捕获 DMA-BUF 独立可用
 // =============================================================================
 
 #[test]
-fn real_gpu_swapchain_dmabuf_and_opaque_fd_fallback() {
+fn real_gpu_swapchain_unified_opaque_fd_and_desktop_dmabuf_intact() {
     let _gpu_guard = GPU_E2E_LOCK.blocking_lock();
     let Ok(ctx) = VulkanGpuContext::new_default() else {
         eprintln!("[skip] 无可用 Vulkan GPU，跳过真实 Swapchain 分配验证");
@@ -133,21 +133,20 @@ fn real_gpu_swapchain_dmabuf_and_opaque_fd_fallback() {
     assert_eq!(sc1.slots().len(), 3);
     let fds1 = sc1.dup_client_fds().expect("dup_client_fds 应成功");
     assert_eq!(fds1.len(), 3);
-    if ctx.supports_dma_buf_modifier() {
-        assert!(
-            matches!(sc1.export_kind, SwapchainExportKind::DmaBuf { .. }),
-            "支持 DRM Modifier 的设备在 sample_count=1,array_size=1 时应优先走 DmaBuf: {:?}",
-            sc1.export_kind
-        );
-        assert!(
-            sc1.slots()
-                .iter()
-                .all(|s| s.desc.drm_format_modifier.is_some()),
-            "DMA-BUF 槽位应携带 drm_format_modifier 元数据"
-        );
-    }
+    assert_eq!(
+        sc1.export_kind,
+        SwapchainExportKind::OpaqueFd,
+        "单采样单图层 OpenXR Swapchain 必须统一走 OpaqueFd 对齐 Monado/WiVRn: {:?}",
+        sc1.export_kind
+    );
+    assert!(
+        sc1.slots()
+            .iter()
+            .all(|s| s.desc.drm_format_modifier.is_none()),
+        "OPAQUE_FD OpenXR Swapchain 槽位必须下发 drm_format_modifier: None"
+    );
     eprintln!(
-        "[swapchain_dmabuf] uuid={:02x?} export_kind={:?} pitch={} size={}",
+        "[swapchain_opaque_fd] uuid={:02x?} export_kind={:?} pitch={} size={}",
         ctx.device_uuid(),
         sc1.export_kind,
         sc1.slots()[0].desc.row_pitch,
@@ -164,7 +163,7 @@ fn real_gpu_swapchain_dmabuf_and_opaque_fd_fallback() {
             0x10,
             3,
         )
-        .expect("多图层 3 槽 Swapchain 应自动回退 OpaqueFd 分配成功");
+        .expect("多图层 3 槽 Swapchain 应走 OpaqueFd 分配成功");
     assert_eq!(sc2.slots().len(), 3);
     assert_eq!(sc2.export_kind, SwapchainExportKind::OpaqueFd);
     assert!(
@@ -183,15 +182,32 @@ fn real_gpu_swapchain_dmabuf_and_opaque_fd_fallback() {
             0x10,
             3,
         )
-        .expect("MSAA 3 槽 Swapchain 应自动回退 OpaqueFd 分配成功");
+        .expect("MSAA 3 槽 Swapchain 应走 OpaqueFd 分配成功");
     assert_eq!(sc3.export_kind, SwapchainExportKind::OpaqueFd);
+    assert!(
+        sc3.slots()
+            .iter()
+            .all(|s| s.desc.drm_format_modifier.is_none())
+    );
     eprintln!(
-        "[swapchain_fallback] multilayer={:?} size={}, msaa4={:?} size={}",
+        "[swapchain_opaque_fd_variants] multilayer={:?} size={}, msaa4={:?} size={}",
         sc2.export_kind,
         sc2.slots()[0].desc.memory_size,
         sc3.export_kind,
         sc3.slots()[0].desc.memory_size
     );
+
+    // 确认桌面捕获的 DMA-BUF 导出路径完全不受 OpenXR Swapchain 统一改走 OPAQUE_FD 影响
+    if ctx.supports_dma_buf_modifier() {
+        let desktop_dmabuf = ctx
+            .allocate_exportable_dmabuf_image(256, 256, vk::Format::B8G8R8A8_UNORM, &[])
+            .expect("桌面捕获可导出 DMA-BUF 路径必须保持完好");
+        let dup_fd = desktop_dmabuf
+            .dup_dmabuf_fd()
+            .expect("桌面捕获 DMA-BUF dup_dmabuf_fd 应成功");
+        drop(dup_fd);
+        assert!(desktop_dmabuf.memory_size >= 256 * 256 * 4);
+    }
 }
 
 // =============================================================================

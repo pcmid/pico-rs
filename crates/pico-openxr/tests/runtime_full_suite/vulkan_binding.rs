@@ -15,8 +15,9 @@ use openxr_sys::{
 };
 
 use openxr_pico::vulkan::{
-    REQUIRED_VK_DEVICE_EXTENSIONS, REQUIRED_VK_INSTANCE_EXTENSIONS, VK_SUCCESS,
-    VkDeviceCreateInfoRaw, VkExtensionPropertiesRaw, VkInstanceCreateInfoRaw,
+    REQUIRED_VK_DEVICE_EXTENSIONS, REQUIRED_VK_DEVICE_EXTENSIONS_STR,
+    REQUIRED_VK_INSTANCE_EXTENSIONS, VK_SUCCESS, VkDeviceCreateInfoRaw, VkInstanceCreateInfoRaw,
+    query_physical_device_uuid,
 };
 
 use crate::harness::*;
@@ -128,58 +129,113 @@ unsafe extern "system" fn mock_vk_get_instance_proc_addr(
     }
 }
 
-unsafe extern "system" fn mock_vk_enum_dev_exts_no_drm_modifier(
+const VK_ERROR_EXTENSION_NOT_PRESENT: VkResult = -7;
+
+unsafe extern "system" fn mock_vk_create_device_proton_strict(
     _phys: VkPhysicalDevice,
-    _layer: *const c_char,
-    count: *mut u32,
-    props: *mut VkExtensionPropertiesRaw,
+    ci: *const VkDeviceCreateInfoRaw,
+    _alloc: *const VkAllocationCallbacks,
+    out_dev: *mut VkDevice,
 ) -> VkResult {
-    const SUPPORTED: &[&[u8]] = &[
-        b"VK_KHR_swapchain",
-        b"VK_KHR_external_memory",
-        b"VK_KHR_external_memory_fd",
-        b"VK_EXT_external_memory_dma_buf",
-        b"VK_KHR_external_semaphore",
-        b"VK_KHR_external_semaphore_fd",
+    // 模拟 Proton winevulkan.dll 设备扩展白名单：不含 VK_EXT_external_memory_dma_buf 与 VK_EXT_image_drm_format_modifier
+    const PROTON_SUPPORTED: &[&str] = &[
+        "VK_KHR_swapchain",
+        "VK_KHR_dedicated_allocation",
+        "VK_KHR_get_memory_requirements2",
+        "VK_KHR_external_memory",
+        "VK_KHR_external_memory_fd",
+        "VK_KHR_external_semaphore",
+        "VK_KHR_external_semaphore_fd",
     ];
+    let info = unsafe { &*ci };
+    let mut collected = Vec::new();
+    for i in 0..(info.enabled_extension_count as usize) {
+        let s = unsafe { CStr::from_ptr(*info.pp_enabled_extension_names.add(i)) }
+            .to_string_lossy()
+            .into_owned();
+        if !PROTON_SUPPORTED.contains(&s.as_str()) {
+            return VK_ERROR_EXTENSION_NOT_PRESENT;
+        }
+        collected.push(s);
+    }
+    *MOCK_VK_DEVICE_EXTS.lock().unwrap() = collected;
     unsafe {
-        if props.is_null() {
-            *count = SUPPORTED.len() as u32;
-            return VK_SUCCESS;
-        }
-        let cap = (*count as usize).min(SUPPORTED.len());
-        for (i, &name) in SUPPORTED.iter().take(cap).enumerate() {
-            let dst = &mut *props.add(i);
-            dst.extension_name = [0; 256];
-            for (j, &b) in name.iter().enumerate() {
-                dst.extension_name[j] = b as c_char;
-            }
-            dst.spec_version = 1;
-        }
-        *count = cap as u32;
+        *out_dev = MOCK_VK_DEVICE_HANDLE;
     }
     VK_SUCCESS
 }
 
-unsafe extern "system" fn mock_vk_gipa_no_drm_modifier(
+unsafe extern "system" fn mock_vk_gipa_proton_strict(
     inst: VkInstance,
     name: *const c_char,
 ) -> Option<unsafe extern "system" fn()> {
     let n = unsafe { CStr::from_ptr(name) }.to_str().ok()?;
-    if n == "vkEnumerateDeviceExtensionProperties" {
+    if n == "vkCreateDevice" {
         return Some(unsafe {
             transmute::<
                 unsafe extern "system" fn(
                     VkPhysicalDevice,
-                    *const c_char,
-                    *mut u32,
-                    *mut VkExtensionPropertiesRaw,
+                    *const VkDeviceCreateInfoRaw,
+                    *const VkAllocationCallbacks,
+                    *mut VkDevice,
                 ) -> VkResult,
                 unsafe extern "system" fn(),
-            >(mock_vk_enum_dev_exts_no_drm_modifier)
+            >(mock_vk_create_device_proton_strict)
         });
     }
     unsafe { mock_vk_get_instance_proc_addr(inst, name) }
+}
+
+#[repr(C)]
+struct MockVkPhysProps2Head {
+    s_type: i32,
+    p_next: *mut c_void,
+    api_version: u32,
+    driver_version: u32,
+    vendor_id: u32,
+    device_id: u32,
+    device_type: i32,
+}
+
+#[repr(C)]
+struct MockVkPhysIdProps {
+    s_type: i32,
+    p_next: *mut c_void,
+    device_uuid: [u8; 16],
+}
+
+const VK10_TEST_UUID: [u8; 16] = [
+    0x10, 0x20, 0x30, 0x40, 0x50, 0x60, 0x70, 0x80, 0x90, 0xA0, 0xB0, 0xC0, 0xD0, 0xE0, 0xF0, 0x01,
+];
+
+unsafe extern "system" fn mock_vk_get_phys_props2_khr_only(
+    _phys: VkPhysicalDevice,
+    props2_raw: *mut c_void,
+) {
+    let props2 = unsafe { &mut *props2_raw.cast::<MockVkPhysProps2Head>() };
+    assert_eq!(props2.s_type, 1_000_059_001);
+    props2.device_type = 2; // DISCRETE_GPU
+    assert!(!props2.p_next.is_null());
+    let id_props = unsafe { &mut *props2.p_next.cast::<MockVkPhysIdProps>() };
+    assert_eq!(id_props.s_type, 1_000_071_004);
+    id_props.device_uuid = VK10_TEST_UUID;
+}
+
+unsafe extern "system" fn mock_vk10_gipa_khr_props_only(
+    _inst: VkInstance,
+    name: *const c_char,
+) -> Option<unsafe extern "system" fn()> {
+    let n = unsafe { CStr::from_ptr(name) }.to_str().ok()?;
+    // 模拟 Vulkan 1.0 实例：核心 vkGetPhysicalDeviceProperties2 不暴露，仅暴露 KHR 入口
+    if n == "vkGetPhysicalDeviceProperties2KHR" {
+        return Some(unsafe {
+            transmute::<
+                unsafe extern "system" fn(VkPhysicalDevice, *mut c_void),
+                unsafe extern "system" fn(),
+            >(mock_vk_get_phys_props2_khr_only)
+        });
+    }
+    None
 }
 
 #[test]
@@ -235,9 +291,23 @@ fn vulkan_enable_and_enable2_inject_deduplicated_extensions_and_validate_binding
     let dev_ext_str = unsafe { CStr::from_ptr(dev_buf.as_ptr()) }
         .to_str()
         .unwrap();
+    assert_eq!(dev_ext_str, REQUIRED_VK_DEVICE_EXTENSIONS_STR);
+    let dev_ext_tokens: Vec<&str> = dev_ext_str.split_ascii_whitespace().collect();
+    assert_eq!(dev_ext_tokens.len(), REQUIRED_VK_DEVICE_EXTENSIONS.len());
     for req in REQUIRED_VK_DEVICE_EXTENSIONS {
-        assert!(dev_ext_str.contains(req.to_str().unwrap()));
+        assert!(dev_ext_tokens.contains(&req.to_str().unwrap()));
     }
+    // 对齐 Monado/WiVRn 与 Proton winevulkan.dll / xrizer Vulkan 1.0：必须包含专用分配与内存需求 2 扩展，绝不含 DMA-BUF / DRM modifier
+    assert!(dev_ext_tokens.contains(&"VK_KHR_dedicated_allocation"));
+    assert!(dev_ext_tokens.contains(&"VK_KHR_get_memory_requirements2"));
+    assert!(
+        !dev_ext_tokens.contains(&"VK_EXT_external_memory_dma_buf"),
+        "设备扩展清单不应包含 Proton winevulkan 不支持的 VK_EXT_external_memory_dma_buf: {dev_ext_str}"
+    );
+    assert!(
+        !dev_ext_tokens.contains(&"VK_EXT_image_drm_format_modifier"),
+        "设备扩展清单不应包含 Proton winevulkan 不支持的 VK_EXT_image_drm_format_modifier: {dev_ext_str}"
+    );
 
     // 2) XR_KHR_vulkan_enable2 (v2)：注入去重扩展且保留调用方 pNext
     let create_vk_inst: pfn::CreateVulkanInstanceKHR =
@@ -322,7 +392,8 @@ fn vulkan_enable_and_enable2_inject_deduplicated_extensions_and_validate_binding
 
     let caller_dev_exts = [
         c"VK_KHR_swapchain".as_ptr(),
-        c"VK_EXT_external_memory_dma_buf".as_ptr(),
+        // 故意重复传入一个必需扩展以验证严格去重
+        c"VK_KHR_dedicated_allocation".as_ptr(),
     ];
     let raw_dev_ci = VkDeviceCreateInfoRaw {
         s_type: 3,
@@ -365,71 +436,74 @@ fn vulkan_enable_and_enable2_inject_deduplicated_extensions_and_validate_binding
     assert_eq!(
         injected_dev
             .iter()
-            .filter(|e| e.as_str() == "VK_EXT_external_memory_dma_buf")
+            .filter(|e| e.as_str() == "VK_KHR_dedicated_allocation")
             .count(),
         1
     );
     for req in REQUIRED_VK_DEVICE_EXTENSIONS {
         assert!(injected_dev.iter().any(|e| e == req.to_str().unwrap()));
     }
+    assert!(
+        !injected_dev
+            .iter()
+            .any(|e| e == "VK_EXT_external_memory_dma_buf"
+                || e == "VK_EXT_image_drm_format_modifier"),
+        "xrCreateVulkanDeviceKHR 不应注入 DMA-BUF / DRM modifier 扩展: {injected_dev:?}"
+    );
 
-    // 2b) 当物理设备枚举出不支持 VK_EXT_image_drm_format_modifier 时，仅注入设备实际支持的可选扩展，避免 vkCreateDevice 失败
+    // 2b) 模拟 Proton winevulkan.dll 严格扩展校验：不含 DMA-BUF / DRM modifier 时 vkCreateDevice 仍直接返回 VK_SUCCESS
     let caller_only_swapchain = [c"VK_KHR_swapchain".as_ptr()];
-    let raw_dev_ci_no_drm = VkDeviceCreateInfoRaw {
+    let raw_dev_ci_proton = VkDeviceCreateInfoRaw {
         enabled_extension_count: caller_only_swapchain.len() as u32,
         pp_enabled_extension_names: caller_only_swapchain.as_ptr(),
         ..raw_dev_ci
     };
-    let xr_vk_dev_ci_no_drm = VulkanDeviceCreateInfoKHR {
-        pfn_get_instance_proc_addr: Some(mock_vk_gipa_no_drm_modifier),
-        vulkan_create_info: (&raw const raw_dev_ci_no_drm).cast::<VkDeviceCreateInfo>(),
+    let xr_vk_dev_ci_proton = VulkanDeviceCreateInfoKHR {
+        pfn_get_instance_proc_addr: Some(mock_vk_gipa_proton_strict),
+        vulkan_create_info: (&raw const raw_dev_ci_proton).cast::<VkDeviceCreateInfo>(),
         ..xr_vk_dev_ci
     };
-    let mut vk_dev_no_drm: VkDevice = ptr::null();
+    let mut vk_dev_proton: VkDevice = ptr::null();
     assert_eq!(
         unsafe {
             create_vk_dev(
                 inst,
-                &raw const xr_vk_dev_ci_no_drm,
-                &raw mut vk_dev_no_drm,
+                &raw const xr_vk_dev_ci_proton,
+                &raw mut vk_dev_proton,
                 &raw mut vk_res,
             )
         },
         XrResult::SUCCESS
     );
-    assert_eq!(vk_res, VK_SUCCESS);
-    let injected_no_drm = MOCK_VK_DEVICE_EXTS.lock().unwrap().clone();
-    assert!(
-        injected_no_drm
-            .iter()
-            .any(|e| e == "VK_KHR_external_memory")
+    assert_eq!(
+        vk_res, VK_SUCCESS,
+        "Proton winevulkan.dll 模拟设备创建应成功，不得因未支持 DMA-BUF/DRM modifier 失败"
     );
-    assert!(
-        injected_no_drm
-            .iter()
-            .any(|e| e == "VK_KHR_external_memory_fd")
-    );
-    assert!(
-        injected_no_drm
-            .iter()
-            .any(|e| e == "VK_EXT_external_memory_dma_buf")
-    );
-    assert!(
-        injected_no_drm
-            .iter()
-            .any(|e| e == "VK_KHR_external_semaphore")
-    );
-    assert!(
-        injected_no_drm
-            .iter()
-            .any(|e| e == "VK_KHR_external_semaphore_fd")
-    );
-    assert!(
-        !injected_no_drm
-            .iter()
-            .any(|e| e == "VK_EXT_image_drm_format_modifier"),
-        "不支持 DRM modifier 的设备不应被强行注入 VK_EXT_image_drm_format_modifier: {injected_no_drm:?}"
-    );
+    let injected_proton = MOCK_VK_DEVICE_EXTS.lock().unwrap().clone();
+    for expected in [
+        "VK_KHR_swapchain",
+        "VK_KHR_dedicated_allocation",
+        "VK_KHR_get_memory_requirements2",
+        "VK_KHR_external_memory",
+        "VK_KHR_external_memory_fd",
+        "VK_KHR_external_semaphore",
+        "VK_KHR_external_semaphore_fd",
+    ] {
+        assert!(
+            injected_proton.iter().any(|e| e == expected),
+            "缺少期望扩展 {expected}: {injected_proton:?}"
+        );
+    }
+
+    // 2c) 验证 Vulkan 1.0 实例（仅暴露 vkGetPhysicalDeviceProperties2KHR）可正确读取物理设备 UUID
+    let vk10_uuid = unsafe {
+        query_physical_device_uuid(
+            mock_vk10_gipa_khr_props_only,
+            MOCK_VK_INSTANCE_HANDLE,
+            MOCK_VK_PHYS_HANDLE,
+        )
+    };
+    assert_eq!(vk10_uuid, VK10_TEST_UUID);
 
     // 3) 未调用 xrGetVulkanGraphicsRequirements(2)KHR 前创建 Vulkan Session 必须返回 ERROR_GRAPHICS_REQUIREMENTS_CALL_MISSING
     let create_sess: pfn::CreateSession = unsafe { load_fn(gipa, inst, c"xrCreateSession") };
@@ -465,7 +539,8 @@ fn vulkan_enable_and_enable2_inject_deduplicated_extensions_and_validate_binding
         unsafe { get_vk_reqs2(inst, sys_id, &raw mut reqs) },
         XrResult::SUCCESS
     );
-    assert!(reqs.min_api_version_supported >= Version::new(1, 1, 0));
+    assert_eq!(reqs.min_api_version_supported, Version::new(1, 0, 0));
+    assert!(reqs.max_api_version_supported >= Version::new(1, 4, 0));
 
     let bad_binding = GraphicsBindingVulkanKHR {
         device: ptr::null(),

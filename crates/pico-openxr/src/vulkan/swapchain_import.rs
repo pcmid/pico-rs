@@ -12,25 +12,20 @@ use super::instance_device::SessionVulkanContext;
 use super::raw_ffi::{
     PfnVkAllocateMemory, PfnVkBindImageMemory, PfnVkCreateImage, PfnVkCreateSemaphore,
     PfnVkDestroyImage, PfnVkDestroySemaphore, PfnVkFreeMemory, PfnVkGetDeviceProcAddr,
-    PfnVkGetImageMemoryRequirements, PfnVkGetMemoryFdPropertiesKHR,
-    PfnVkGetPhysicalDeviceMemoryProperties, PfnVkImportSemaphoreFdKHR,
-    VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT,
-    VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD_BIT_KHR,
+    PfnVkGetImageMemoryRequirements, PfnVkGetPhysicalDeviceMemoryProperties,
+    PfnVkImportSemaphoreFdKHR, VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD_BIT_KHR,
     VK_EXTERNAL_SEMAPHORE_HANDLE_TYPE_OPAQUE_FD_BIT_KHR, VK_IMAGE_LAYOUT_UNDEFINED,
-    VK_IMAGE_TILING_DRM_FORMAT_MODIFIER_EXT, VK_IMAGE_TILING_OPTIMAL, VK_IMAGE_TYPE_2D,
-    VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT, VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT,
-    VK_IMAGE_USAGE_SAMPLED_BIT, VK_IMAGE_USAGE_TRANSFER_DST_BIT, VK_IMAGE_USAGE_TRANSFER_SRC_BIT,
+    VK_IMAGE_TILING_OPTIMAL, VK_IMAGE_TYPE_2D, VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT,
+    VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT, VK_IMAGE_USAGE_SAMPLED_BIT,
+    VK_IMAGE_USAGE_TRANSFER_DST_BIT, VK_IMAGE_USAGE_TRANSFER_SRC_BIT,
     VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, VK_SHARING_MODE_EXCLUSIVE,
     VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_IMAGE_CREATE_INFO, VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO,
-    VK_STRUCTURE_TYPE_IMAGE_DRM_FORMAT_MODIFIER_EXPLICIT_CREATE_INFO_EXT,
     VK_STRUCTURE_TYPE_IMPORT_MEMORY_FD_INFO_KHR, VK_STRUCTURE_TYPE_IMPORT_SEMAPHORE_FD_INFO_KHR,
     VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, VK_STRUCTURE_TYPE_MEMORY_DEDICATED_ALLOCATE_INFO,
-    VK_STRUCTURE_TYPE_MEMORY_FD_PROPERTIES_KHR, VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO,
-    VK_SUCCESS, VkDeviceMemory, VkExtent3D, VkExternalMemoryImageCreateInfo, VkImageCreateInfo,
-    VkImageDrmFormatModifierExplicitCreateInfoEXT, VkImportMemoryFdInfoKHR,
+    VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO, VK_SUCCESS, VkDeviceMemory, VkExtent3D,
+    VkExternalMemoryImageCreateInfo, VkImageCreateInfo, VkImportMemoryFdInfoKHR,
     VkImportSemaphoreFdInfoKHR, VkMemoryAllocateInfo, VkMemoryDedicatedAllocateInfo,
-    VkMemoryFdPropertiesKHR, VkMemoryRequirements, VkPhysicalDeviceMemoryProperties, VkSemaphore,
-    VkSemaphoreCreateInfo, VkSubresourceLayout,
+    VkMemoryRequirements, VkPhysicalDeviceMemoryProperties, VkSemaphore, VkSemaphoreCreateInfo,
 };
 
 /// 指向已导入单张 Vulkan 图像的设备句柄与显存，销毁时由 `Drop` 精确释放。
@@ -120,7 +115,6 @@ struct VulkanImportTable {
     create_image: PfnVkCreateImage,
     destroy_image: PfnVkDestroyImage,
     get_image_mem_reqs: PfnVkGetImageMemoryRequirements,
-    get_memory_fd_properties: Option<PfnVkGetMemoryFdPropertiesKHR>,
     allocate_memory: PfnVkAllocateMemory,
     free_memory: PfnVkFreeMemory,
     bind_image_memory: PfnVkBindImageMemory,
@@ -144,10 +138,6 @@ unsafe fn resolve_vulkan_import_table(ctx: &SessionVulkanContext) -> Option<Vulk
     let create_image_raw = unsafe { gdpa(ctx.device, c"vkCreateImage".as_ptr()) }?;
     let destroy_image_raw = unsafe { gdpa(ctx.device, c"vkDestroyImage".as_ptr()) }?;
     let get_reqs_raw = unsafe { gdpa(ctx.device, c"vkGetImageMemoryRequirements".as_ptr()) }?;
-    let get_fd_props =
-        unsafe { gdpa(ctx.device, c"vkGetMemoryFdPropertiesKHR".as_ptr()) }.map(|f| unsafe {
-            transmute::<unsafe extern "system" fn(), PfnVkGetMemoryFdPropertiesKHR>(f)
-        });
     let alloc_mem_raw = unsafe { gdpa(ctx.device, c"vkAllocateMemory".as_ptr()) }?;
     let free_mem_raw = unsafe { gdpa(ctx.device, c"vkFreeMemory".as_ptr()) }?;
     let bind_mem_raw = unsafe { gdpa(ctx.device, c"vkBindImageMemory".as_ptr()) }?;
@@ -174,7 +164,6 @@ unsafe fn resolve_vulkan_import_table(ctx: &SessionVulkanContext) -> Option<Vulk
         get_image_mem_reqs: unsafe {
             transmute::<unsafe extern "system" fn(), PfnVkGetImageMemoryRequirements>(get_reqs_raw)
         },
-        get_memory_fd_properties: get_fd_props,
         allocate_memory: unsafe {
             transmute::<unsafe extern "system" fn(), PfnVkAllocateMemory>(alloc_mem_raw)
         },
@@ -318,52 +307,16 @@ unsafe fn import_into_vulkan_device(
     let effective_samples = sample_count.max(1);
 
     for (desc, fd) in images.iter().zip(image_fds) {
-        // Vulkan VK_EXT_image_drm_format_modifier 禁止多重采样 (samples > 1) 与 DRM modifier tiling 混用，
-        // 多重采样场景统一采用 VK_IMAGE_TILING_OPTIMAL + OPAQUE_FD。
-        let use_drm_modifier = desc.drm_format_modifier.is_some() && effective_samples == 1;
-        let handle_type = if use_drm_modifier {
-            VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT
-        } else {
-            VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD_BIT_KHR
-        };
-
-        let array_pitch = if effective_array_layers > 1 {
-            u64::from(desc.row_pitch).saturating_mul(u64::from(desc.height))
-        } else {
-            0
-        };
-        if use_drm_modifier && effective_array_layers > 1 && array_pitch == 0 {
+        // OpenXR Swapchain 已统一走 VK_IMAGE_TILING_OPTIMAL + OPAQUE_FD（与 Monado / WiVRn 及 Proton / xrizer 对齐），
+        // 客户端不再启用 DMA-BUF / DRM modifier 扩展；若收到意外的 drm_format_modifier 描述，立即拒绝并安全释放全部 FD。
+        if desc.drm_format_modifier.is_some() {
             return Err(XrResult::ERROR_RUNTIME_FAILURE);
         }
 
-        // Vulkan 规范 VUID-VkImageDrmFormatModifierExplicitCreateInfoEXT-size-02267：
-        // 显式指定 DRM format modifier 平面布局时 `size` 必须为 0。
-        let plane_layout = VkSubresourceLayout {
-            offset: 0,
-            size: 0,
-            row_pitch: u64::from(desc.row_pitch),
-            array_pitch,
-            depth_pitch: 0,
-        };
-        let drm_info = if use_drm_modifier {
-            desc.drm_format_modifier
-                .map(|modifier| VkImageDrmFormatModifierExplicitCreateInfoEXT {
-                    s_type: VK_STRUCTURE_TYPE_IMAGE_DRM_FORMAT_MODIFIER_EXPLICIT_CREATE_INFO_EXT,
-                    p_next: ptr::null(),
-                    drm_format_modifier: modifier,
-                    drm_format_modifier_plane_count: 1,
-                    p_plane_layouts: &raw const plane_layout,
-                })
-        } else {
-            None
-        };
-
         let ext_mem_info = VkExternalMemoryImageCreateInfo {
             s_type: VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_IMAGE_CREATE_INFO,
-            p_next: drm_info
-                .as_ref()
-                .map_or(ptr::null(), |d| ptr::from_ref(d).cast::<c_void>()),
-            handle_types: handle_type,
+            p_next: ptr::null(),
+            handle_types: VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD_BIT_KHR,
         };
 
         let img_ci = VkImageCreateInfo {
@@ -380,11 +333,7 @@ unsafe fn import_into_vulkan_device(
             mip_levels: 1,
             array_layers: effective_array_layers,
             samples: effective_samples,
-            tiling: if drm_info.is_some() {
-                VK_IMAGE_TILING_DRM_FORMAT_MODIFIER_EXT
-            } else {
-                VK_IMAGE_TILING_OPTIMAL
-            },
+            tiling: VK_IMAGE_TILING_OPTIMAL,
             usage: map_xr_usage_to_vk_usage(usage_flags, desc.format),
             sharing_mode: VK_SHARING_MODE_EXCLUSIVE,
             queue_family_index_count: 0,
@@ -409,31 +358,16 @@ unsafe fn import_into_vulkan_device(
         let mut reqs = VkMemoryRequirements::default();
         unsafe { (tbl.get_image_mem_reqs)(ctx.device, vk_image, &raw mut reqs) };
 
-        let mut effective_type_bits = reqs.memory_type_bits;
-        if handle_type == VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT
-            && let Some(get_fd_props) = tbl.get_memory_fd_properties
-        {
-            let mut fd_props = VkMemoryFdPropertiesKHR {
-                s_type: VK_STRUCTURE_TYPE_MEMORY_FD_PROPERTIES_KHR,
-                p_next: ptr::null_mut(),
-                memory_type_bits: 0,
-            };
-            let props_res =
-                unsafe { get_fd_props(ctx.device, handle_type, fd.as_raw_fd(), &raw mut fd_props) };
-            if props_res != VK_SUCCESS {
-                unsafe { (tbl.destroy_image)(ctx.device, vk_image, ptr::null()) };
-                return Err(XrResult::ERROR_RUNTIME_FAILURE);
-            }
-            effective_type_bits &= fd_props.memory_type_bits;
-        }
-
-        let Some(mem_type_idx) = find_memory_type_index(&mem_props, effective_type_bits) else {
+        // 按 Vulkan 规范 VUID-vkGetMemoryFdPropertiesKHR-handleType-00674：
+        // 不得对 OPAQUE_FD 调用 vkGetMemoryFdPropertiesKHR，直接使用图像内存需求掩码并优先选 DEVICE_LOCAL，
+        // 与服务端 allocate_single_opaque_slot 保持完全一致的 memoryTypeIndex 选择顺序。
+        let Some(mem_type_idx) = find_memory_type_index(&mem_props, reqs.memory_type_bits) else {
             unsafe { (tbl.destroy_image)(ctx.device, vk_image, ptr::null()) };
             return Err(XrResult::ERROR_RUNTIME_FAILURE);
         };
 
-        // 链尾附带 VkMemoryDedicatedAllocateInfo 适配真实跨厂商 GPU 外部显存导入，
-        // 同时保持 VkImportMemoryFdInfoKHR 位于 alloc_info.p_next 首位以兼容现有模拟单测。
+        // 链尾附带 VkMemoryDedicatedAllocateInfo（依赖 VK_KHR_dedicated_allocation / VK_KHR_get_memory_requirements2 兼容 Vulkan 1.0），
+        // 同时保持 VkImportMemoryFdInfoKHR 位于 alloc_info.p_next 首位。
         let dedicated_alloc_info = VkMemoryDedicatedAllocateInfo {
             s_type: VK_STRUCTURE_TYPE_MEMORY_DEDICATED_ALLOCATE_INFO,
             p_next: ptr::null(),
@@ -443,7 +377,7 @@ unsafe fn import_into_vulkan_device(
         let import_fd_info = VkImportMemoryFdInfoKHR {
             s_type: VK_STRUCTURE_TYPE_IMPORT_MEMORY_FD_INFO_KHR,
             p_next: (&raw const dedicated_alloc_info).cast::<c_void>(),
-            handle_type,
+            handle_type: VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD_BIT_KHR,
             fd: fd.as_raw_fd(),
         };
         let alloc_info = VkMemoryAllocateInfo {
