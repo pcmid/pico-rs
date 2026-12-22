@@ -23,9 +23,13 @@ impl DaemonCore {
                         session.wireless.hmd_audio_downlink_channel,
                         transport.clone_media_sender(),
                     ) {
-                        (Some(ch), Some(media_tx)) => {
-                            Some((*conn_id, session.media_generation(), ch, media_tx))
-                        }
+                        (Some(ch), Some(media_tx)) => Some((
+                            *conn_id,
+                            session.media_generation(),
+                            transport.current_media_epoch(),
+                            ch,
+                            media_tx,
+                        )),
                         _ => None,
                     }
                 } else {

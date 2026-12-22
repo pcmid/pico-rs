@@ -153,6 +153,7 @@ fn vr_dropped_frame_branches_request_idr_on_advanced_encoders() {
         &tx,
         Some(&metrics),
         MediaOutboundItem::StereoPair {
+            media_epoch: 0,
             left_channel: 5,
             right_channel: 7,
             is_keyframe: true,
@@ -169,6 +170,7 @@ fn vr_dropped_frame_branches_request_idr_on_advanced_encoders() {
         &tx,
         Some(&metrics),
         MediaOutboundItem::StereoPair {
+            media_epoch: 0,
             left_channel: 5,
             right_channel: 7,
             is_keyframe: false,
@@ -437,6 +439,7 @@ fn vr_worker_draining_flushes_queued_tail_frames_before_exit_frames_and_honors_c
 
     let params = VrStereoWorkerParams {
         session_gen: grant.generation(),
+        media_epoch: 0,
         left_hmd_channel: 5,
         right_hmd_channel: 7,
         encode_config: VrStereoEncodeConfig {
@@ -480,13 +483,13 @@ fn vr_worker_draining_flushes_queued_tail_frames_before_exit_frames_and_honors_c
     handle.expect("worker join handle").join().unwrap();
 
     let flatten_item = |item: MediaOutboundItem, out: &mut Vec<Bytes>| match item {
-        MediaOutboundItem::Single(b) => out.push(b),
+        MediaOutboundItem::Single { frame, .. } => out.push(frame),
         MediaOutboundItem::VideoSingle { frame, .. } => out.push(frame),
         MediaOutboundItem::StereoPair { left, right, .. } => {
             out.push(left);
             out.push(right);
         }
-        MediaOutboundItem::ExitControlFrames(frames) => out.extend(frames),
+        MediaOutboundItem::ExitControlFrames { frames, .. } => out.extend(frames),
     };
     let mut drained = Vec::new();
     while let Ok(item) = outbound_rx.try_recv() {

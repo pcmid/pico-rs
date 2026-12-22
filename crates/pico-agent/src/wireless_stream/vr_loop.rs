@@ -575,6 +575,7 @@ pub(super) fn run_vr_stereo_worker_loop(ctx: VrStereoLoopContext) {
             &outbound_tx,
             queue_metrics.as_deref(),
             MediaOutboundItem::StereoPair {
+                media_epoch: params.media_epoch,
                 left_channel: params.left_hmd_channel,
                 right_channel: params.right_hmd_channel,
                 is_keyframe: pair_is_keyframe,
@@ -652,6 +653,7 @@ pub(super) fn run_vr_stereo_worker_loop(ctx: VrStereoLoopContext) {
         let _ = send_exit_control_frames_interruptible(
             &outbound_tx,
             queue_metrics.as_deref(),
+            params.media_epoch,
             exit_frames,
             &stop_bg,
             &media_gate,

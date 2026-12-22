@@ -1045,3 +1045,140 @@ async fn user_disconnect_during_vr_stereo_and_ready_emits_ordered_teardown_disco
             if ev.state_type == PicoConnectState::Idle.as_i32()
     ));
 }
+
+#[tokio::test(flavor = "current_thread")]
+async fn repeated_exit_vr_streaming_cancels_prior_draining_worker_and_blocks_stale_t1_after_t2() {
+    let _gpu_guard = DAEMON_CORE_GPU_LOCK.lock().await;
+    use pico_protocol::messages::{
+        LaunchSteamVrRequest, StartSteamVrStreamingRequest, SteamVrState,
+    };
+
+    let PchTestHarness {
+        mut core,
+        mut out_rx,
+        ..
+    } = setup_authorized_core_for_pch_test("repeat-exit-vr-cancel", false, None, None);
+    let _ = drain_outbound_ch1_envelopes(&mut out_rx);
+
+    // 1) 完成 Launch -> Start -> SetStreamingSessionParamResponse(SteamVr)，拉起真实 vr_worker
+    core.handle_auth_ch1(AuthCh1Event::LaunchSteamVrRequest(LaunchSteamVrRequest {
+        request_id: "rep_exit_launch".to_owned(),
+    }));
+    let _ = drain_outbound_ch1_envelopes(&mut out_rx);
+    core.handle_auth_ch1(AuthCh1Event::StartSteamVrStreamingRequest(
+        StartSteamVrStreamingRequest {
+            request_id: "rep_exit_start".to_owned(),
+        },
+    ));
+    let vr_req = drain_outbound_ch1_envelopes(&mut out_rx)
+        .into_iter()
+        .find_map(|e| match e {
+            Ch1EventEnvelope::Auth(AuthCh1Event::SetStreamingSessionParamRequest(r))
+                if r.action_type == SessionActionType::SteamVr.as_i32() =>
+            {
+                Some(*r)
+            }
+            _ => None,
+        })
+        .expect("must emit SteamVr SetStreamingSessionParamRequest");
+    let vr_sp = vr_req.session_param.clone().unwrap();
+    let old_fb_channels: Vec<u8> = vr_sp
+        .video_tracks
+        .iter()
+        .filter_map(|t| t.transport.as_ref().map(|tp| tp.channel_id as u8))
+        .collect();
+    assert_eq!(old_fb_channels.len(), 2);
+
+    core.handle_auth_ch1(AuthCh1Event::SetStreamingSessionParamResponse(Box::new(
+        SetStreamingSessionParamResponse {
+            request_id: vr_req.request_id,
+            action_type: SessionActionType::SteamVr.as_i32(),
+            session_param: Some(vr_sp),
+        },
+    )));
+    let _ = drain_outbound_ch1_envelopes(&mut out_rx);
+    assert!(
+        core.authorized_session()
+            .unwrap()
+            .wireless
+            .vr_worker
+            .is_some(),
+        "SetStreamingSessionParamResponse(SteamVr) must spawn real vr_worker"
+    );
+
+    // 2) 连续两次调用 exit_vr_streaming_to_desktop()：
+    //    第 1 次把 vr_worker 转入后台排空携带 T1；第 2 次在排空期间立刻再调，必须取消旧排空线程、递增媒体世代并直发 T2
+    core.exit_vr_streaming_to_desktop().unwrap();
+    let t1_id = core
+        .authorized_session()
+        .unwrap()
+        .wireless
+        .latest_session_param_req_id
+        .clone()
+        .expect("first exit must record T1");
+    assert!(
+        core.authorized_session()
+            .unwrap()
+            .wireless
+            .has_draining_vr_workers(),
+        "first exit must register draining VR worker cancel flag"
+    );
+
+    core.exit_vr_streaming_to_desktop().unwrap();
+    let t2_id = core
+        .authorized_session()
+        .unwrap()
+        .wireless
+        .latest_session_param_req_id
+        .clone()
+        .expect("second exit must record T2");
+    assert_ne!(t1_id, t2_id);
+    assert!(
+        !core
+            .authorized_session()
+            .unwrap()
+            .wireless
+            .has_draining_vr_workers(),
+        "second exit_vr_streaming_to_desktop must cancel prior draining VR workers"
+    );
+
+    // 等待后台旧排空线程收尾，断言出站队列只收到 T2 且绝不出现 T1 倒灌
+    tokio::time::sleep(Duration::from_millis(60)).await;
+    let envs = drain_outbound_ch1_envelopes(&mut out_rx);
+    let transition_ids: Vec<String> = envs
+        .iter()
+        .filter_map(|e| match e {
+            Ch1EventEnvelope::Auth(AuthCh1Event::SetStreamingSessionParamRequest(r))
+                if r.action_type == SessionActionType::Transition.as_i32() =>
+            {
+                Some(r.request_id.clone())
+            }
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        transition_ids,
+        vec![t2_id.clone()],
+        "stale T1 from canceled draining worker must never leak after T2"
+    );
+    assert!(envs.iter().any(|e| matches!(
+        e,
+        Ch1EventEnvelope::Auth(AuthCh1Event::UpdateSteamVrState(ev))
+            if ev.steamvr_state == SteamVrState::Standby.as_i32()
+    )));
+
+    // 头显回复 T2 后必须正常提交入站通道表、卸载旧 VR 视频反馈通道
+    core.handle_auth_ch1(AuthCh1Event::SetStreamingSessionParamResponse(Box::new(
+        SetStreamingSessionParamResponse {
+            request_id: t2_id,
+            action_type: SessionActionType::Transition.as_i32(),
+            session_param: None,
+        },
+    )));
+    for &fb_ch in &old_fb_channels {
+        assert!(matches!(
+            core.channel_table.classify(fb_ch),
+            crate::channel_table::ChannelRoute::DropUnregistered
+        ));
+    }
+}

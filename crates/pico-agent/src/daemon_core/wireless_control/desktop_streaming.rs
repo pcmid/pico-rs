@@ -228,6 +228,12 @@ impl DaemonCore {
             streaming_params: sanitized_params,
         };
 
+        if !was_desktop {
+            // 从 Idle/VR 首次切入桌面流前停掉旧音频并递增媒体世代，拦截队列中残留的旧 VR 帧/旧排空控制帧
+            self.audio_bridge.set_direct_media_streaming(None);
+            self.advance_transport_media_epoch();
+        }
+
         self.send_ch1_envelope(&Ch1EventEnvelope::Auth(
             AuthCh1Event::SetStreamingSessionParamRequest(Box::new(session_req)),
         ));
@@ -511,6 +517,8 @@ impl DaemonCore {
         }
         self.collect_retiring_workers();
         self.audio_bridge.set_direct_media_streaming(None);
+        // 停止全部桌面流并直发 Transition 前递增媒体世代，避免旧桌面视频/音频帧在 Transition 之后倒灌
+        self.advance_transport_media_epoch();
         if let Err(err) = self.stage_stage2_inbound_channels(0) {
             tracing::warn!(
                 target: super::LOG_TARGET,

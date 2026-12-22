@@ -737,7 +737,8 @@ async fn proton_probe_vr_exit_deadlock_stop_steamvr_and_vr_disconnect_e2e() {
     };
     use pico_protocol::messages::{
         LaunchSteamVrRequest, RESULT_CODE_INVALID_STREAMING_CONTENT_PARAM, SessionActionType,
-        StartSteamVrStreamingRequest, SteamVrState, StopSteamVrStreamingRequest,
+        SetStreamingSessionParamResponse, StartSteamVrStreamingRequest, SteamVrState,
+        StopSteamVrStreamingRequest, TrackDirection, VR_EYE_TRACK_LEFT, VR_EYE_TRACK_RIGHT,
     };
     use tokio::net::UnixStream;
 
@@ -929,8 +930,41 @@ async fn proton_probe_vr_exit_deadlock_stop_steamvr_and_vr_disconnect_e2e() {
     );
 
     // -------------------------------------------------------------------------
-    // 3) 头显端发 StopSteamVRStreamingRequest（42B）退出 VR -> 按序下发 Transition + StopSteamVRStreamingResponse + Standby(1)
+    // 3) 真实 VR 推流态下头显发 StopSteamVRStreamingRequest（42B）退出 VR：
+    //    完成 SetStreamingSessionParamResponse(SteamVr) 拉起真实 vr_worker 并确认 TCP 已收到实拍 Ch 5/7 帧后，
+    //    再发 StopSteamVRStreamingRequest -> 按序下发 Transition -> StopSteamVRStreamingResponse -> Standby(1)，
+    //    且 Transition 之后 TCP 流上绝不再倒灌任何旧 Ch 3/5/7 媒体帧！
     // -------------------------------------------------------------------------
+    let build_hmd_vr_session_param_resp =
+        |req: pico_protocol::messages::SetStreamingSessionParamRequest| {
+            let mut sp = req.session_param.unwrap();
+            for at in &mut sp.audio_tracks {
+                if let Some(tp) = &mut at.transport
+                    && tp.direction == TrackDirection::Send.as_i32()
+                {
+                    tp.direction = TrackDirection::Recv.as_i32();
+                    tp.channel_id = 3;
+                }
+            }
+            for vt in &mut sp.video_tracks {
+                if let Some(tp) = &mut vt.transport {
+                    tp.direction = TrackDirection::Recv.as_i32();
+                    tp.channel_id = if vt.display_or_eye_name == VR_EYE_TRACK_LEFT {
+                        5
+                    } else if vt.display_or_eye_name == VR_EYE_TRACK_RIGHT {
+                        7
+                    } else {
+                        5
+                    };
+                }
+            }
+            SetStreamingSessionParamResponse {
+                request_id: req.request_id,
+                action_type: req.action_type,
+                session_param: Some(sp),
+            }
+        };
+
     hmd.send_ch1(&Ch1EventEnvelope::Auth(AuthCh1Event::LaunchSteamVrRequest(
         LaunchSteamVrRequest {
             request_id: "e2e_launch_for_stop".to_owned(),
@@ -945,15 +979,47 @@ async fn proton_probe_vr_exit_deadlock_stop_steamvr_and_vr_disconnect_e2e() {
         }),
     ))
     .await;
-    loop {
-        if let Ch1EventEnvelope::Auth(AuthCh1Event::UpdateSteamVrState(ev)) =
-            hmd.recv_next_ch1().await
-            && ev.steamvr_state == SteamVrState::Streaming.as_i32()
-        {
-            break;
+    let mut stop_vr_param_req = None;
+    let mut stop_got_streaming = false;
+    while !(stop_vr_param_req.is_some() && stop_got_streaming) {
+        match hmd.recv_next_ch1().await {
+            Ch1EventEnvelope::Auth(AuthCh1Event::SetStreamingSessionParamRequest(r))
+                if r.action_type == SessionActionType::SteamVr.as_i32() =>
+            {
+                stop_vr_param_req = Some(*r);
+            }
+            Ch1EventEnvelope::Auth(AuthCh1Event::UpdateSteamVrState(ev))
+                if ev.steamvr_state == SteamVrState::Streaming.as_i32() =>
+            {
+                stop_got_streaming = true;
+            }
+            _ => {}
         }
     }
-    // 消费其余起流伴随事件（ChangeBodyTrackingState / UpdateSteamVrApp）后发 StopSteamVRStreamingRequest
+    hmd.send_ch1(&Ch1EventEnvelope::Auth(
+        AuthCh1Event::SetStreamingSessionParamResponse(Box::new(build_hmd_vr_session_param_resp(
+            stop_vr_param_req.unwrap(),
+        ))),
+    ))
+    .await;
+    // 等待真实 vr_worker 在 TCP 上真正推来至少一对 Ch 5 + Ch 7 媒体帧，证明 media_tx / writer_task 正在活跃推流
+    let mut saw_live_l = false;
+    let mut saw_live_r = false;
+    tokio::time::timeout(Duration::from_secs(3), async {
+        while !(saw_live_l && saw_live_r) {
+            let f = hmd.recv_frame().await;
+            if f.channel == 5 {
+                saw_live_l = true;
+            } else if f.channel == 7 {
+                saw_live_r = true;
+            }
+        }
+    })
+    .await
+    .expect(
+        "完成 SetStreamingSessionParamResponse(SteamVr) 后必须收到真实 vr_worker 的 Ch 5/7 媒体帧",
+    );
+
     hmd.send_ch1(&Ch1EventEnvelope::Auth(
         AuthCh1Event::StopSteamVrStreamingRequest(StopSteamVrStreamingRequest {
             request_id: "sQwcu2qR".to_owned(),
@@ -961,26 +1027,40 @@ async fn proton_probe_vr_exit_deadlock_stop_steamvr_and_vr_disconnect_e2e() {
     ))
     .await;
     let mut stop_seq = Vec::new();
+    let mut saw_stop_transition = false;
+    let mut leaked_media_after_stop = Vec::<u8>::new();
     tokio::time::timeout(Duration::from_secs(3), async {
         while stop_seq.len() < 3 {
-            match hmd.recv_next_ch1().await {
-                Ch1EventEnvelope::Auth(AuthCh1Event::SetStreamingSessionParamRequest(r))
-                    if r.action_type == SessionActionType::Transition.as_i32() =>
-                {
-                    stop_seq.push("Transition");
+            let f = hmd.recv_frame().await;
+            if f.channel == 3 || f.channel == 5 || f.channel == 7 {
+                if saw_stop_transition {
+                    leaked_media_after_stop.push(f.channel);
                 }
-                Ch1EventEnvelope::Auth(AuthCh1Event::StopSteamVrStreamingResponse(r))
-                    if r.request_id == "sQwcu2qR"
-                        && r.result.as_ref().is_some_and(|res| res.result_code == 0) =>
-                {
-                    stop_seq.push("StopSteamVRStreamingResponse");
+                continue;
+            }
+            if f.channel == pico_protocol::frame::CHANNEL_DEFAULT_PICO_CONNECT
+                && let Ok(env) = pico_protocol::ch1::decode_ch1_event(&f.payload)
+            {
+                match env {
+                    Ch1EventEnvelope::Auth(AuthCh1Event::SetStreamingSessionParamRequest(r))
+                        if r.action_type == SessionActionType::Transition.as_i32() =>
+                    {
+                        saw_stop_transition = true;
+                        stop_seq.push("Transition");
+                    }
+                    Ch1EventEnvelope::Auth(AuthCh1Event::StopSteamVrStreamingResponse(r))
+                        if r.request_id == "sQwcu2qR"
+                            && r.result.as_ref().is_some_and(|res| res.result_code == 0) =>
+                    {
+                        stop_seq.push("StopSteamVRStreamingResponse");
+                    }
+                    Ch1EventEnvelope::Auth(AuthCh1Event::UpdateSteamVrState(ev))
+                        if ev.steamvr_state == SteamVrState::Standby.as_i32() =>
+                    {
+                        stop_seq.push("Standby");
+                    }
+                    _ => {}
                 }
-                Ch1EventEnvelope::Auth(AuthCh1Event::UpdateSteamVrState(ev))
-                    if ev.steamvr_state == SteamVrState::Standby.as_i32() =>
-                {
-                    stop_seq.push("Standby");
-                }
-                _ => {}
             }
         }
     })
@@ -990,10 +1070,27 @@ async fn proton_probe_vr_exit_deadlock_stop_steamvr_and_vr_disconnect_e2e() {
         stop_seq,
         vec!["Transition", "StopSteamVRStreamingResponse", "Standby"]
     );
+    // 再静默观察 250ms，确保 media_rx 中积压的旧 VR 帧已被媒体世代门控全部丢弃、绝不倒灌
+    let quiet_stop_deadline = tokio::time::Instant::now() + Duration::from_millis(250);
+    while let Some(rem) = quiet_stop_deadline.checked_duration_since(tokio::time::Instant::now()) {
+        match tokio::time::timeout(rem, hmd.recv_frame()).await {
+            Ok(f) if f.channel == 3 || f.channel == 5 || f.channel == 7 => {
+                leaked_media_after_stop.push(f.channel);
+            }
+            Ok(_) => {}
+            Err(_) => break,
+        }
+    }
+    assert!(
+        leaked_media_after_stop.is_empty(),
+        "StopSteamVRStreamingRequest 发出 Transition 后绝不得再收到旧媒体帧，实收通道: {leaked_media_after_stop:?}"
+    );
 
     // -------------------------------------------------------------------------
-    // 4) VrStereo 期间 PC 端主动断开（GUI DisconnectActiveSession）->
-    //    先拆 VR 轨 + Standby(1) 再发 DisconnectFromPeerDeviceRequest + UpdateDeviceStateEvent(Idle)，并退回 Ch1Idle
+    // 4) 真实 VR 推流态下 PC 端主动断开（GUI DisconnectActiveSession）->
+    //    完成 SetStreamingSessionParamResponse(SteamVr) 拉起真实 vr_worker 并确认 Ch 5/7 活跃推流后再断开，
+    //    必须先拆 VR 轨 + Standby(1) 再发 DisconnectFromPeerDeviceRequest + UpdateDeviceStateEvent(Idle) 退回 Ch1Idle，
+    //    且 Transition / DisconnectRequest 之后 TCP 流上绝不再倒灌任何旧 Ch 3/5/7 媒体帧！
     // -------------------------------------------------------------------------
     hmd.send_ch1(&Ch1EventEnvelope::Auth(AuthCh1Event::LaunchSteamVrRequest(
         LaunchSteamVrRequest {
@@ -1009,14 +1106,43 @@ async fn proton_probe_vr_exit_deadlock_stop_steamvr_and_vr_disconnect_e2e() {
         }),
     ))
     .await;
-    loop {
-        if let Ch1EventEnvelope::Auth(AuthCh1Event::UpdateSteamVrState(ev)) =
-            hmd.recv_next_ch1().await
-            && ev.steamvr_state == SteamVrState::Streaming.as_i32()
-        {
-            break;
+    let mut disc_vr_param_req = None;
+    let mut disc_got_streaming = false;
+    while !(disc_vr_param_req.is_some() && disc_got_streaming) {
+        match hmd.recv_next_ch1().await {
+            Ch1EventEnvelope::Auth(AuthCh1Event::SetStreamingSessionParamRequest(r))
+                if r.action_type == SessionActionType::SteamVr.as_i32() =>
+            {
+                disc_vr_param_req = Some(*r);
+            }
+            Ch1EventEnvelope::Auth(AuthCh1Event::UpdateSteamVrState(ev))
+                if ev.steamvr_state == SteamVrState::Streaming.as_i32() =>
+            {
+                disc_got_streaming = true;
+            }
+            _ => {}
         }
     }
+    hmd.send_ch1(&Ch1EventEnvelope::Auth(
+        AuthCh1Event::SetStreamingSessionParamResponse(Box::new(build_hmd_vr_session_param_resp(
+            disc_vr_param_req.unwrap(),
+        ))),
+    ))
+    .await;
+    let mut saw_disc_l = false;
+    let mut saw_disc_r = false;
+    tokio::time::timeout(Duration::from_secs(3), async {
+        while !(saw_disc_l && saw_disc_r) {
+            let f = hmd.recv_frame().await;
+            if f.channel == 5 {
+                saw_disc_l = true;
+            } else if f.channel == 7 {
+                saw_disc_r = true;
+            }
+        }
+    })
+    .await
+    .expect("断开前必须确认真实 vr_worker 已在 TCP 上推送 Ch 5/7 媒体帧");
 
     let gui_stream = UnixStream::connect(&gui_sock).await.unwrap();
     let (mut gui_r, mut gui_w) = gui_stream.into_split();
@@ -1051,28 +1177,42 @@ async fn proton_probe_vr_exit_deadlock_stop_steamvr_and_vr_disconnect_e2e() {
     }
 
     let mut disc_seq = Vec::new();
+    let mut saw_disc_transition = false;
+    let mut leaked_media_after_disc = Vec::<u8>::new();
     tokio::time::timeout(Duration::from_secs(3), async {
         while disc_seq.len() < 4 {
-            match hmd.recv_next_ch1().await {
-                Ch1EventEnvelope::Auth(AuthCh1Event::SetStreamingSessionParamRequest(r))
-                    if r.action_type == SessionActionType::Transition.as_i32() =>
-                {
-                    disc_seq.push("Transition");
+            let f = hmd.recv_frame().await;
+            if f.channel == 3 || f.channel == 5 || f.channel == 7 {
+                if saw_disc_transition {
+                    leaked_media_after_disc.push(f.channel);
                 }
-                Ch1EventEnvelope::Auth(AuthCh1Event::UpdateSteamVrState(ev))
-                    if ev.steamvr_state == SteamVrState::Standby.as_i32() =>
-                {
-                    disc_seq.push("Standby");
+                continue;
+            }
+            if f.channel == pico_protocol::frame::CHANNEL_DEFAULT_PICO_CONNECT
+                && let Ok(env) = pico_protocol::ch1::decode_ch1_event(&f.payload)
+            {
+                match env {
+                    Ch1EventEnvelope::Auth(AuthCh1Event::SetStreamingSessionParamRequest(r))
+                        if r.action_type == SessionActionType::Transition.as_i32() =>
+                    {
+                        saw_disc_transition = true;
+                        disc_seq.push("Transition");
+                    }
+                    Ch1EventEnvelope::Auth(AuthCh1Event::UpdateSteamVrState(ev))
+                        if ev.steamvr_state == SteamVrState::Standby.as_i32() =>
+                    {
+                        disc_seq.push("Standby");
+                    }
+                    Ch1EventEnvelope::PreAuth(PreAuthCh1Event::DisconnectRequest(_)) => {
+                        disc_seq.push("DisconnectRequest");
+                    }
+                    Ch1EventEnvelope::PreAuth(PreAuthCh1Event::UpdateDeviceState(ev))
+                        if ev.state_type == PicoConnectState::Idle.as_i32() =>
+                    {
+                        disc_seq.push("UpdateDeviceStateIdle");
+                    }
+                    _ => {}
                 }
-                Ch1EventEnvelope::PreAuth(PreAuthCh1Event::DisconnectRequest(_)) => {
-                    disc_seq.push("DisconnectRequest");
-                }
-                Ch1EventEnvelope::PreAuth(PreAuthCh1Event::UpdateDeviceState(ev))
-                    if ev.state_type == PicoConnectState::Idle.as_i32() =>
-                {
-                    disc_seq.push("UpdateDeviceStateIdle");
-                }
-                _ => {}
             }
         }
     })
@@ -1086,6 +1226,20 @@ async fn proton_probe_vr_exit_deadlock_stop_steamvr_and_vr_disconnect_e2e() {
             "DisconnectRequest",
             "UpdateDeviceStateIdle"
         ]
+    );
+    let quiet_disc_deadline = tokio::time::Instant::now() + Duration::from_millis(250);
+    while let Some(rem) = quiet_disc_deadline.checked_duration_since(tokio::time::Instant::now()) {
+        match tokio::time::timeout(rem, hmd.recv_frame()).await {
+            Ok(f) if f.channel == 3 || f.channel == 5 || f.channel == 7 => {
+                leaked_media_after_disc.push(f.channel);
+            }
+            Ok(_) => {}
+            Err(_) => break,
+        }
+    }
+    assert!(
+        leaked_media_after_disc.is_empty(),
+        "VrStereo 态主动断开回 Ch1Idle 后绝不得再收到旧媒体帧，实收通道: {leaked_media_after_disc:?}"
     );
     assert_eq!(
         agent.state_rx.borrow().connection_state,

@@ -171,6 +171,7 @@ async fn high_priority_control_clock_sync_preempts_queued_media_and_samples_pre_
     let right_frame = encode_mux_frame_bytes(7, &[0xBB; 128]).unwrap();
     media_tx
         .try_send(MediaOutboundItem::StereoPair {
+            media_epoch: 0,
             left_channel: 5,
             right_channel: 7,
             is_keyframe: true,
@@ -181,7 +182,10 @@ async fn high_priority_control_clock_sync_preempts_queued_media_and_samples_pre_
     for _ in 0..4 {
         let audio_frame = encode_mux_frame_bytes(3, &[0x11; 64]).unwrap();
         media_tx
-            .try_send(MediaOutboundItem::Single(audio_frame))
+            .try_send(MediaOutboundItem::Single {
+                media_epoch: 0,
+                frame: audio_frame,
+            })
             .unwrap();
     }
 
@@ -341,6 +345,7 @@ async fn writer_task_drops_queued_stale_delta_frames_while_awaiting_idr_without_
     for _ in 0..3 {
         media_tx
             .try_send(MediaOutboundItem::VideoSingle {
+                media_epoch: 0,
                 channel: 5,
                 is_keyframe: false,
                 frame: desk_p.clone(),
@@ -348,10 +353,14 @@ async fn writer_task_drops_queued_stale_delta_frames_while_awaiting_idr_without_
             .unwrap();
     }
     media_tx
-        .try_send(MediaOutboundItem::Single(audio_pkt))
+        .try_send(MediaOutboundItem::Single {
+            media_epoch: 0,
+            frame: audio_pkt,
+        })
         .unwrap();
     media_tx
         .try_send(MediaOutboundItem::VideoSingle {
+            media_epoch: 0,
             channel: 5,
             is_keyframe: true,
             frame: desk_idr,
@@ -359,6 +368,7 @@ async fn writer_task_drops_queued_stale_delta_frames_while_awaiting_idr_without_
         .unwrap();
     media_tx
         .try_send(MediaOutboundItem::VideoSingle {
+            media_epoch: 0,
             channel: 5,
             is_keyframe: false,
             frame: desk_p_after,
@@ -367,6 +377,7 @@ async fn writer_task_drops_queued_stale_delta_frames_while_awaiting_idr_without_
     for _ in 0..2 {
         media_tx
             .try_send(MediaOutboundItem::StereoPair {
+                media_epoch: 0,
                 left_channel: 6,
                 right_channel: 7,
                 is_keyframe: false,
@@ -377,6 +388,7 @@ async fn writer_task_drops_queued_stale_delta_frames_while_awaiting_idr_without_
     }
     media_tx
         .try_send(MediaOutboundItem::StereoPair {
+            media_epoch: 0,
             left_channel: 6,
             right_channel: 7,
             is_keyframe: true,
@@ -385,7 +397,10 @@ async fn writer_task_drops_queued_stale_delta_frames_while_awaiting_idr_without_
         })
         .unwrap();
     media_tx
-        .try_send(MediaOutboundItem::ExitControlFrames(vec![exit_ctrl]))
+        .try_send(MediaOutboundItem::ExitControlFrames {
+            media_epoch: 0,
+            frames: vec![exit_ctrl],
+        })
         .unwrap();
 
     let mut rx_buf = BytesMut::new();
@@ -417,4 +432,99 @@ async fn writer_task_drops_queued_stale_delta_frames_while_awaiting_idr_without_
     assert!(!metrics.is_channel_awaiting_idr(5));
     assert!(!metrics.is_channel_awaiting_idr(6));
     assert!(!metrics.is_channel_awaiting_idr(7));
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn writer_task_drops_stale_media_epoch_items_after_control_teardown() {
+    use pico_protocol::frame::encode_mux_frame_bytes;
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let client_fut = TcpStream::connect(addr);
+    let accept_fut = listener.accept();
+    let (client_res, accept_res) = tokio::join!(client_fut, accept_fut);
+    let mut peer = client_res.unwrap();
+    let (server_stream, peer_addr) = accept_res.unwrap();
+
+    let (inbound_tx, _inbound_rx) = mpsc::channel::<TransportInboundEvent>(16);
+    let transport = attach_tcp_stream(
+        ConnId(99),
+        server_stream,
+        peer_addr,
+        [0x55; 8],
+        false,
+        Duration::from_secs(60),
+        inbound_tx,
+    );
+    let media_tx = transport.clone_media_sender().unwrap();
+    let metrics = transport.clone_queue_metrics();
+    let old_epoch = transport.current_media_epoch();
+
+    // 在 current_thread 下 writer_task 尚未调度前，先向 media_rx 塞入旧世代的 VR 双目/桌面/音频/排空控制帧
+    media_tx
+        .try_send(MediaOutboundItem::StereoPair {
+            media_epoch: old_epoch,
+            left_channel: 5,
+            right_channel: 7,
+            is_keyframe: true,
+            left: encode_mux_frame_bytes(5, b"stale-vr-l").unwrap(),
+            right: encode_mux_frame_bytes(7, b"stale-vr-r").unwrap(),
+        })
+        .unwrap();
+    media_tx
+        .try_send(MediaOutboundItem::Single {
+            media_epoch: old_epoch,
+            frame: encode_mux_frame_bytes(3, b"stale-audio").unwrap(),
+        })
+        .unwrap();
+    media_tx
+        .try_send(MediaOutboundItem::VideoSingle {
+            media_epoch: old_epoch,
+            channel: 5,
+            is_keyframe: true,
+            frame: encode_mux_frame_bytes(5, b"stale-desk").unwrap(),
+        })
+        .unwrap();
+    media_tx
+        .try_send(MediaOutboundItem::ExitControlFrames {
+            media_epoch: old_epoch,
+            frames: vec![encode_mux_frame_bytes(1, b"stale-exit-t1").unwrap()],
+        })
+        .unwrap();
+
+    // 模拟拆轨或断开回 Ch1Idle：先递增媒体世代，再由高优 control_tx 发送拆轨/断开帧，随后入队新世代媒体帧验证通道仍可用
+    let new_epoch = transport.advance_media_epoch();
+    assert_ne!(new_epoch, old_epoch);
+    assert!(transport.try_send_control_raw(encode_mux_frame_bytes(1, b"ctrl-transition").unwrap()));
+    assert!(transport.try_send_control_raw(encode_mux_frame_bytes(1, b"ctrl-disconnect").unwrap()));
+    media_tx
+        .try_send(MediaOutboundItem::Single {
+            media_epoch: new_epoch,
+            frame: encode_mux_frame_bytes(3, b"fresh-epoch-audio").unwrap(),
+        })
+        .unwrap();
+
+    let mut rx_buf = BytesMut::new();
+    let mut tmp = [0u8; 2048];
+    let mut received = Vec::<(u8, Vec<u8>)>::new();
+    while received.len() < 3 {
+        let n = tokio::time::timeout(Duration::from_secs(2), peer.read(&mut tmp))
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(n > 0);
+        rx_buf.extend_from_slice(&tmp[..n]);
+        while let Some(mux) = try_decode_mux_frame(&mut rx_buf).unwrap() {
+            received.push((mux.channel, mux.payload.to_vec()));
+        }
+    }
+    assert_eq!(
+        received,
+        vec![
+            (1, b"ctrl-transition".to_vec()),
+            (1, b"ctrl-disconnect".to_vec()),
+            (3, b"fresh-epoch-audio".to_vec()),
+        ]
+    );
+    assert_eq!(metrics.dropped_stale_epoch_items(), 4);
 }

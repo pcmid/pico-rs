@@ -317,6 +317,7 @@ fn real_gpu_4k60_dynamic_hevc_full_range_latency_and_throughput_benchmark() {
         Arc::clone(&ctx),
         DesktopStreamWorkerParams {
             session_gen,
+            media_epoch: 0,
             display_id: "pico_phys_0".to_owned(),
             is_virtual_display: false,
             hmd_video_channel: 0x05,

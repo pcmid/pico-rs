@@ -175,6 +175,10 @@ impl SessionWirelessState {
         self.retire_join_handle(handle);
     }
 
+    pub(crate) fn has_draining_vr_workers(&self) -> bool {
+        !self.draining_vr_cancel_flags.is_empty()
+    }
+
     pub(crate) fn cancel_draining_vr_workers(&mut self) {
         for flag in self.draining_vr_cancel_flags.drain(..) {
             flag.store(true, Ordering::Release);

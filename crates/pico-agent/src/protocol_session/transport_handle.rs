@@ -100,12 +100,15 @@ impl ControlOutboundItem {
 }
 
 /// 可背压媒体出站消息：支持下行音频、桌面单轨视频与 VR 双目原子成对视频提交。
+/// 每项均绑定入队时的出站媒体世代 `media_epoch`，`writer_task` 消费前强制校验与当前世代一致，
+/// 确保拆轨、切流或断开回 `Ch1Idle` 后已排队在 `media_rx` 的旧媒体帧与旧排空控制帧绝不倒灌写上 TCP。
 #[derive(Clone, Debug)]
 pub enum MediaOutboundItem {
     /// 非视频单帧媒体 `MuxFrame`（下行 10 ms 裸 PCM 音频帧等，不受视频 `awaiting_idr` 丢帧影响）。
-    Single(Bytes),
+    Single { media_epoch: u64, frame: Bytes },
     /// 单路视频帧（桌面 HEVC）：携带出站通道与关键帧标记，供写任务在 `awaiting_idr` 期间直接丢弃队列中已积压的旧 P 帧。
     VideoSingle {
+        media_epoch: u64,
         channel: u8,
         is_keyframe: bool,
         frame: Bytes,
@@ -114,6 +117,7 @@ pub enum MediaOutboundItem {
     /// 保证左右眼与 `frame_index` 要么成对入队发送，要么在队列满时成对丢弃并双目同打 IDR；
     /// 携带左右眼通道与双目关键帧标记，供写任务在 `awaiting_idr` 期间跳过旧 P 帧对。
     StereoPair {
+        media_epoch: u64,
         left_channel: u8,
         right_channel: u8,
         is_keyframe: bool,
@@ -121,7 +125,21 @@ pub enum MediaOutboundItem {
         right: Bytes,
     },
     /// VR 优雅排空尾帧后的拆轨过渡控制帧序列（严格排在队列最后一帧 VR 视频帧之后按序刷出）。
-    ExitControlFrames(Vec<Bytes>),
+    ExitControlFrames {
+        media_epoch: u64,
+        frames: Vec<Bytes>,
+    },
+}
+
+impl MediaOutboundItem {
+    pub const fn media_epoch(&self) -> u64 {
+        match self {
+            Self::Single { media_epoch, .. }
+            | Self::VideoSingle { media_epoch, .. }
+            | Self::StereoPair { media_epoch, .. }
+            | Self::ExitControlFrames { media_epoch, .. } => *media_epoch,
+        }
+    }
 }
 
 /// TCP 出站媒体发送队列瞬时背压快照（供 ABR 控制器无锁采样）。
@@ -133,18 +151,44 @@ pub struct SendQueueSnapshot {
     pub max_wait_ms: u32,
 }
 
-/// 线程间共享的无锁发送队列背压指标与按视频通道的 `awaiting_idr` 状态位图（覆盖全 `u8` 通道范围）。
+/// 线程间共享的无锁发送队列背压指标、媒体出站世代与按视频通道的 `awaiting_idr` 状态位图（覆盖全 `u8` 通道范围）。
 #[derive(Debug, Default)]
 pub struct SendQueueMetrics {
     dropped_frames: AtomicU64,
     max_wait_ms: AtomicU32,
     awaiting_idr_mask: [AtomicU64; 4],
     dropped_stale_delta_frames: AtomicU64,
+    media_epoch: AtomicU64,
+    dropped_stale_epoch_items: AtomicU64,
 }
 
 impl SendQueueMetrics {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    pub fn current_media_epoch(&self) -> u64 {
+        self.media_epoch.load(Ordering::Acquire)
+    }
+
+    /// 递增出站媒体发送队列世代：此后 `writer_task` 从 `media_rx` 消费到旧世代项时一律直接丢弃。
+    pub fn advance_media_epoch(&self) -> u64 {
+        self.media_epoch
+            .fetch_add(1, Ordering::AcqRel)
+            .wrapping_add(1)
+    }
+
+    pub fn is_media_epoch_current(&self, epoch: u64) -> bool {
+        self.media_epoch.load(Ordering::Acquire) == epoch
+    }
+
+    pub fn record_stale_epoch_drop(&self) {
+        self.dropped_stale_epoch_items
+            .fetch_add(1, Ordering::AcqRel);
+    }
+
+    pub fn dropped_stale_epoch_items(&self) -> u64 {
+        self.dropped_stale_epoch_items.load(Ordering::Acquire)
     }
 
     pub fn record_wait_ms(&self, wait_ms: u32) {
@@ -275,6 +319,14 @@ impl ActiveTransportHandle {
         Arc::clone(&self.queue_metrics)
     }
 
+    pub fn current_media_epoch(&self) -> u64 {
+        self.queue_metrics.current_media_epoch()
+    }
+
+    pub fn advance_media_epoch(&self) -> u64 {
+        self.queue_metrics.advance_media_epoch()
+    }
+
     /// 标记指定出站视频通道等待关键帧恢复（写任务将立即跳过队列中排在新 IDR 前的旧 P 帧）。
     pub fn mark_video_channel_awaiting_idr(&self, channel: u8) {
         self.queue_metrics.mark_channel_awaiting_idr(channel);
@@ -308,6 +360,7 @@ impl ActiveTransportHandle {
     pub(crate) fn mock_for_test(conn_id: ConnId) -> (Self, MockOutboundReceiver) {
         let (control_tx, control_rx) = mpsc::channel::<ControlOutboundItem>(128);
         let (media_tx, media_rx) = mpsc::channel::<MediaOutboundItem>(128);
+        let queue_metrics = Arc::new(SendQueueMetrics::new());
         let reader_abort = tokio::spawn(std::future::pending::<()>()).abort_handle();
         let keepalive_abort = tokio::spawn(std::future::pending::<()>()).abort_handle();
         (
@@ -316,7 +369,7 @@ impl ActiveTransportHandle {
                 peer_addr: SocketAddr::from(([127, 0, 0, 1], 49999)),
                 control_tx: Some(control_tx),
                 media_tx: Some(media_tx),
-                queue_metrics: Arc::new(SendQueueMetrics::new()),
+                queue_metrics: Arc::clone(&queue_metrics),
                 prc1_token: [0u8; 8],
                 initiated_outbound: false,
                 connection_id: None,
@@ -334,6 +387,7 @@ impl ActiveTransportHandle {
             MockOutboundReceiver {
                 control_rx,
                 media_rx,
+                queue_metrics,
                 pending_media_frames: VecDeque::new(),
             },
         )
@@ -344,6 +398,7 @@ impl ActiveTransportHandle {
 pub(crate) struct MockOutboundReceiver {
     control_rx: mpsc::Receiver<ControlOutboundItem>,
     media_rx: mpsc::Receiver<MediaOutboundItem>,
+    queue_metrics: Arc<SendQueueMetrics>,
     pending_media_frames: VecDeque<Bytes>,
 }
 
@@ -358,23 +413,32 @@ impl MockOutboundReceiver {
         if let Some(frame) = self.pending_media_frames.pop_front() {
             return Ok(frame);
         }
-        match self.media_rx.try_recv() {
-            Ok(MediaOutboundItem::Single(b)) => Ok(b),
-            Ok(MediaOutboundItem::VideoSingle { frame, .. }) => Ok(frame),
-            Ok(MediaOutboundItem::StereoPair { left, right, .. }) => {
-                self.pending_media_frames.push_back(right);
-                Ok(left)
-            }
-            Ok(MediaOutboundItem::ExitControlFrames(frames)) => {
-                let mut iter = frames.into_iter();
-                if let Some(first) = iter.next() {
-                    self.pending_media_frames.extend(iter);
-                    Ok(first)
-                } else {
-                    Err(mpsc::error::TryRecvError::Empty)
+        loop {
+            match self.media_rx.try_recv() {
+                Ok(item)
+                    if !self
+                        .queue_metrics
+                        .is_media_epoch_current(item.media_epoch()) =>
+                {
+                    self.queue_metrics.record_stale_epoch_drop();
+                    continue;
                 }
+                Ok(MediaOutboundItem::Single { frame, .. }) => return Ok(frame),
+                Ok(MediaOutboundItem::VideoSingle { frame, .. }) => return Ok(frame),
+                Ok(MediaOutboundItem::StereoPair { left, right, .. }) => {
+                    self.pending_media_frames.push_back(right);
+                    return Ok(left);
+                }
+                Ok(MediaOutboundItem::ExitControlFrames { frames, .. }) => {
+                    let mut iter = frames.into_iter();
+                    if let Some(first) = iter.next() {
+                        self.pending_media_frames.extend(iter);
+                        return Ok(first);
+                    }
+                    continue;
+                }
+                Err(err) => return Err(err),
             }
-            Err(err) => Err(err),
         }
     }
 }

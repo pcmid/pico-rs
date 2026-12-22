@@ -224,6 +224,7 @@ impl DaemonCore {
         }
         self.collect_retiring_workers();
         self.audio_bridge.set_direct_media_streaming(None);
+        self.advance_transport_media_epoch();
         self.apply_hmd_link_telemetry_to_view();
         self.push_streaming_telemetry();
         if sync_host_input_capture {

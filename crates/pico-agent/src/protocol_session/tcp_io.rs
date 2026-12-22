@@ -239,57 +239,67 @@ pub fn attach_tcp_stream_with_initial_buf(
                 }
                 media_opt = media_rx.recv(), if !media_closed => {
                     match media_opt {
-                        Some(MediaOutboundItem::Single(chunk)) => {
-                            if !write_all_or_report_closed(&mut writer, &writer_tx, conn_id, &chunk).await {
-                                return;
+                        Some(item) => {
+                            if !writer_queue_metrics.is_media_epoch_current(item.media_epoch()) {
+                                writer_queue_metrics.record_stale_epoch_drop();
+                                continue;
                             }
-                        }
-                        Some(MediaOutboundItem::VideoSingle {
-                            channel,
-                            is_keyframe,
-                            frame,
-                        }) => {
-                            if writer_queue_metrics.is_channel_awaiting_idr(channel) {
-                                if is_keyframe {
-                                    writer_queue_metrics.clear_channel_awaiting_idr(channel);
-                                } else {
-                                    writer_queue_metrics.record_stale_delta_drop();
-                                    continue;
+                            match item {
+                                MediaOutboundItem::Single { frame: chunk, .. } => {
+                                    if !write_all_or_report_closed(&mut writer, &writer_tx, conn_id, &chunk).await {
+                                        return;
+                                    }
                                 }
-                            }
-                            if !write_all_or_report_closed(&mut writer, &writer_tx, conn_id, &frame).await {
-                                return;
-                            }
-                        }
-                        Some(MediaOutboundItem::StereoPair {
-                            left_channel,
-                            right_channel,
-                            is_keyframe,
-                            left,
-                            right,
-                        }) => {
-                            if writer_queue_metrics.is_channel_awaiting_idr(left_channel)
-                                || writer_queue_metrics.is_channel_awaiting_idr(right_channel)
-                            {
-                                if is_keyframe {
-                                    writer_queue_metrics.clear_channel_awaiting_idr(left_channel);
-                                    writer_queue_metrics.clear_channel_awaiting_idr(right_channel);
-                                } else {
-                                    writer_queue_metrics.record_stale_delta_drop();
-                                    continue;
+                                MediaOutboundItem::VideoSingle {
+                                    channel,
+                                    is_keyframe,
+                                    frame,
+                                    ..
+                                } => {
+                                    if writer_queue_metrics.is_channel_awaiting_idr(channel) {
+                                        if is_keyframe {
+                                            writer_queue_metrics.clear_channel_awaiting_idr(channel);
+                                        } else {
+                                            writer_queue_metrics.record_stale_delta_drop();
+                                            continue;
+                                        }
+                                    }
+                                    if !write_all_or_report_closed(&mut writer, &writer_tx, conn_id, &frame).await {
+                                        return;
+                                    }
                                 }
-                            }
-                            if !write_all_or_report_closed(&mut writer, &writer_tx, conn_id, &left).await {
-                                return;
-                            }
-                            if !write_all_or_report_closed(&mut writer, &writer_tx, conn_id, &right).await {
-                                return;
-                            }
-                        }
-                        Some(MediaOutboundItem::ExitControlFrames(frames)) => {
-                            for chunk in frames {
-                                if !write_all_or_report_closed(&mut writer, &writer_tx, conn_id, &chunk).await {
-                                    return;
+                                MediaOutboundItem::StereoPair {
+                                    left_channel,
+                                    right_channel,
+                                    is_keyframe,
+                                    left,
+                                    right,
+                                    ..
+                                } => {
+                                    if writer_queue_metrics.is_channel_awaiting_idr(left_channel)
+                                        || writer_queue_metrics.is_channel_awaiting_idr(right_channel)
+                                    {
+                                        if is_keyframe {
+                                            writer_queue_metrics.clear_channel_awaiting_idr(left_channel);
+                                            writer_queue_metrics.clear_channel_awaiting_idr(right_channel);
+                                        } else {
+                                            writer_queue_metrics.record_stale_delta_drop();
+                                            continue;
+                                        }
+                                    }
+                                    if !write_all_or_report_closed(&mut writer, &writer_tx, conn_id, &left).await {
+                                        return;
+                                    }
+                                    if !write_all_or_report_closed(&mut writer, &writer_tx, conn_id, &right).await {
+                                        return;
+                                    }
+                                }
+                                MediaOutboundItem::ExitControlFrames { frames, .. } => {
+                                    for chunk in frames {
+                                        if !write_all_or_report_closed(&mut writer, &writer_tx, conn_id, &chunk).await {
+                                            return;
+                                        }
+                                    }
                                 }
                             }
                         }

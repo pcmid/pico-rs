@@ -74,6 +74,7 @@ enum DownlinkDirectInject {
 struct DownlinkDirectHandle {
     conn_id: ConnId,
     session_gen: u64,
+    media_epoch: u64,
     hmd_audio_ch: u8,
     pcm_tx: tokio::sync::mpsc::Sender<PcmFrame10ms>,
     inject_tx: tokio::sync::mpsc::Sender<DownlinkDirectInject>,
@@ -251,11 +252,12 @@ impl AudioBridge {
         target: Option<(
             ConnId,
             u64,
+            u64,
             u8,
             tokio::sync::mpsc::Sender<MediaOutboundItem>,
         )>,
     ) {
-        let Some((conn_id, session_gen, hmd_audio_ch, media_tx)) = target else {
+        let Some((conn_id, session_gen, media_epoch, hmd_audio_ch, media_tx)) = target else {
             self.set_streaming_active(false, None);
             return;
         };
@@ -266,6 +268,7 @@ impl AudioBridge {
         if let Some(ref existing) = self.direct_downlink
             && existing.conn_id == conn_id
             && existing.session_gen == session_gen
+            && existing.media_epoch == media_epoch
             && existing.hmd_audio_ch == hmd_audio_ch
             && !existing.pcm_tx.is_closed()
         {
@@ -327,7 +330,10 @@ impl AudioBridge {
                 let mut delivered = 0usize;
                 for frame in frames {
                     if let Ok(mux_bytes) = encode_mux_frame_bytes(hmd_audio_ch, &frame) {
-                        match media_tx.try_send(MediaOutboundItem::Single(mux_bytes)) {
+                        match media_tx.try_send(MediaOutboundItem::Single {
+                            media_epoch,
+                            frame: mux_bytes,
+                        }) {
                             Ok(()) => delivered += 1,
                             Err(tokio::sync::mpsc::error::TrySendError::Full(_)) => {}
                             Err(tokio::sync::mpsc::error::TrySendError::Closed(_)) => {
@@ -376,6 +382,7 @@ impl AudioBridge {
         self.direct_downlink = Some(DownlinkDirectHandle {
             conn_id,
             session_gen,
+            media_epoch,
             hmd_audio_ch,
             pcm_tx: pcm_tx.clone(),
             inject_tx,

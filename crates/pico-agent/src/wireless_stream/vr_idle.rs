@@ -163,6 +163,7 @@ pub(super) fn maybe_emit_vr_idle_placeholder(
                                 outbound_tx,
                                 queue_metrics,
                                 MediaOutboundItem::StereoPair {
+                                    media_epoch: params.media_epoch,
                                     left_channel: params.left_hmd_channel,
                                     right_channel: params.right_hmd_channel,
                                     is_keyframe: lpkt.is_keyframe && rpkt.is_keyframe,

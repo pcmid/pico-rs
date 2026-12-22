@@ -32,6 +32,7 @@ use crate::video_encoder::{
 #[derive(Clone, Debug)]
 pub struct DesktopStreamWorkerParams {
     pub session_gen: u64,
+    pub media_epoch: u64,
     pub display_id: String,
     pub is_virtual_display: bool,
     pub hmd_video_channel: u8,
@@ -547,6 +548,7 @@ impl DesktopWirelessWorker {
                         &outbound_tx,
                         queue_metrics.as_deref(),
                         MediaOutboundItem::VideoSingle {
+                            media_epoch: params.media_epoch,
                             channel: hmd_ch,
                             is_keyframe: pkt.is_keyframe,
                             frame: mux_bytes,

@@ -708,6 +708,9 @@ impl DaemonCore {
         self.collect_retiring_workers();
 
         if leaving_capture.is_some() {
+            // 递增出站媒体队列世代，确保已排入 media_rx 的旧会话视频/音频/排空控制帧
+            // 绝不会在后续切回 Ch1Idle 后发出的拆轨/断开报文之后倒灌写上同一条 TCP 连接。
+            self.advance_transport_media_epoch();
             let keep_ch1 = matches!(
                 self.connection,
                 ConnectionSlot::Ch1Idle { .. }
@@ -737,6 +740,18 @@ impl DaemonCore {
         self.sync_host_input_capture_config();
         self.sync_audio_streaming_activation();
         self.publish_state_snapshot();
+    }
+
+    pub(in crate::daemon_core) fn current_transport_media_epoch(&self) -> u64 {
+        self.active_transport
+            .as_ref()
+            .map_or(0, ActiveTransportHandle::current_media_epoch)
+    }
+
+    pub(in crate::daemon_core) fn advance_transport_media_epoch(&self) {
+        if let Some(transport) = &self.active_transport {
+            transport.advance_media_epoch();
+        }
     }
 
     /// 重置时钟同步基线、SHM 链路遥测（RTT / 偏移）并向已连入 GUI 推送归零后的链路与追踪遥测。

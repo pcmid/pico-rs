@@ -246,8 +246,10 @@ impl DaemonCore {
                     continue;
                 }
             };
+            let media_epoch = self.current_transport_media_epoch();
             let params = DesktopStreamWorkerParams {
                 session_gen,
+                media_epoch,
                 display_id: track.display_id.clone(),
                 is_virtual_display: track.is_virtual,
                 hmd_video_channel: hmd_video_ch,
@@ -365,8 +367,10 @@ impl DaemonCore {
             }
         };
         let resolved_codec = self.vr_resolved_codec;
+        let media_epoch = self.current_transport_media_epoch();
         let params = VrStereoWorkerParams {
             session_gen,
+            media_epoch,
             left_hmd_channel: left_ch,
             right_hmd_channel: right_ch,
             encode_config: self.vr_encode_config,

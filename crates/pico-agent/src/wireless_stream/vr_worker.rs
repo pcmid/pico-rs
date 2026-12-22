@@ -22,6 +22,7 @@ use crate::video_encoder::{VideoCodecProfile, VideoEncoderConfig, VulkanVideoBac
 #[derive(Clone, Copy, Debug)]
 pub struct VrStereoWorkerParams {
     pub session_gen: u64,
+    pub media_epoch: u64,
     pub left_hmd_channel: u8,
     pub right_hmd_channel: u8,
     pub encode_config: VrStereoEncodeConfig,

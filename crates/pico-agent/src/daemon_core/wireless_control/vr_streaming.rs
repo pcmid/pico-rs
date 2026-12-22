@@ -181,6 +181,9 @@ impl DaemonCore {
             return;
         };
         self.collect_retiring_workers();
+        self.audio_bridge.set_direct_media_streaming(None);
+        // 切入新 VR 会话前递增媒体世代，拦截队列中残留的旧桌面帧/旧音频帧/旧排空控制帧
+        self.advance_transport_media_epoch();
 
         let vr_video_tracks = vec![
             VideoTrack {
@@ -323,10 +326,11 @@ impl DaemonCore {
             "received StopSteamVRStreamingRequest from headset; tearing down VR stream to desktop"
         );
         self.pending_openxr_session_exit_deadline = None;
-        let was_vr_stereo = self
-            .authorized_session()
-            .is_some_and(|s| s.wireless.active_mode == ActiveStreamingMode::VrStereo);
-        if !was_vr_stereo {
+        let should_teardown_vr = self.authorized_session().is_some_and(|s| {
+            s.wireless.active_mode == ActiveStreamingMode::VrStereo
+                || s.wireless.has_draining_vr_workers()
+        });
+        if !should_teardown_vr {
             let Some(session) = self.authorized_session_mut() else {
                 return;
             };
@@ -373,6 +377,8 @@ impl DaemonCore {
         };
         self.collect_retiring_workers();
         self.audio_bridge.set_direct_media_streaming(None);
+        // 在高优 control_tx 发送拆轨过渡帧前递增媒体世代，确保 media_rx 中积压的旧 VR 视频/音频/排空帧被写任务直接丢弃
+        self.advance_transport_media_epoch();
         self.apply_hmd_link_telemetry_to_view();
         if let Err(err) = self.stage_stage2_inbound_channels(0) {
             tracing::warn!(
@@ -438,6 +444,8 @@ impl DaemonCore {
                 );
             };
             session.set_video_streaming_active(false);
+            // 取消任何先前仍在后台排空的旧 VR 退流线程，避免旧 Transition(T1) 在新 Transition(T2) 之后倒灌
+            session.wireless.cancel_draining_vr_workers();
             let draining_worker = session.wireless.vr_worker.take();
             session.wireless.last_stream_frame_at = None;
             session.wireless.udp_probe = None;
@@ -522,6 +530,8 @@ impl DaemonCore {
             }
             self.collect_retiring_workers();
         } else {
+            // 直发高优 control_tx 退出帧前递增媒体世代，拦截已入队 media_rx 的旧 VR 视频/音频与旧排空 Transition(T1)
+            self.advance_transport_media_epoch();
             for env in &exit_envelopes {
                 self.send_ch1_envelope(env);
             }
@@ -642,6 +652,7 @@ impl DaemonCore {
                 if let Some(session) = self.authorized_session_mut() {
                     session.set_video_streaming_active(false);
                     session.cursor_style_tracker.reset();
+                    session.wireless.cancel_draining_vr_workers();
                     session.wireless.retire_all_desktop_workers();
                     if let Some(worker) = session.wireless.vr_worker.take() {
                         session.wireless.retire_vr_worker(worker);
@@ -653,6 +664,7 @@ impl DaemonCore {
                 }
                 self.collect_retiring_workers();
                 self.audio_bridge.set_direct_media_streaming(None);
+                self.advance_transport_media_epoch();
                 self.apply_hmd_link_telemetry_to_view();
                 self.push_streaming_telemetry();
                 self.on_desktop_streaming_stopped();

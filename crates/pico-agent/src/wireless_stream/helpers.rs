@@ -322,15 +322,22 @@ pub(super) enum MuxSendOutcome {
 pub(super) fn send_exit_control_frames_interruptible(
     outbound_tx: &mpsc::Sender<MediaOutboundItem>,
     queue_metrics: Option<&SendQueueMetrics>,
+    media_epoch: u64,
     frames: Vec<Bytes>,
     stop_flag: &AtomicBool,
     media_gate: &MediaSessionGate,
     session_gen: u64,
 ) -> bool {
-    let mut item = MediaOutboundItem::ExitControlFrames(frames);
+    let mut item = MediaOutboundItem::ExitControlFrames {
+        media_epoch,
+        frames,
+    };
     let mut waited_ms: u32 = 0;
     for _ in 0..500 {
-        if stop_flag.load(Ordering::Acquire) || !media_gate.is_frame_authorized(session_gen) {
+        if stop_flag.load(Ordering::Acquire)
+            || !media_gate.is_frame_authorized(session_gen)
+            || queue_metrics.is_some_and(|m| !m.is_media_epoch_current(media_epoch))
+        {
             return false;
         }
         match outbound_tx.try_send(item) {
@@ -361,9 +368,13 @@ pub(super) fn send_media_item_interruptible(
     media_gate: &MediaSessionGate,
     session_gen: u64,
 ) -> MuxSendOutcome {
+    let media_epoch = item.media_epoch();
     let mut waited_ms: u32 = 0;
     for _ in 0..25 {
-        if stop_flag.load(Ordering::Acquire) || !media_gate.is_frame_authorized(session_gen) {
+        if stop_flag.load(Ordering::Acquire)
+            || !media_gate.is_frame_authorized(session_gen)
+            || queue_metrics.is_some_and(|m| !m.is_media_epoch_current(media_epoch))
+        {
             return MuxSendOutcome::Disconnected;
         }
         match outbound_tx.try_send(item) {
