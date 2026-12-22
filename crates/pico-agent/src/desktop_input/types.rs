@@ -109,8 +109,8 @@ pub fn clamp_norm_coord(v: f32) -> f32 {
 ///
 /// Per Android `MotionEvent` specification (`AXIS_VSCROLL` / `AXIS_HSCROLL`), scroll axis values
 /// are already expressed directly in logical wheel detents (`1.0` = 1 detent). (`InputDeviceEvent`
-/// wheel frames with `keycode = 101` use captured `PICO_WHEEL_UNITS_PER_DETENT = 100.0` per detent
-/// and are scaled separately in `handle_input_device_event`.)
+/// wheel frames with `keycode = 0` or `keycode = 101` use `PICO_WHEEL_UNITS_PER_DETENT = 20.0` /
+/// official scroll curves and are scaled separately in `handle_input_device_event`.)
 #[inline]
 pub fn normalize_motion_scroll_detents(axis_value: i32) -> f32 {
     axis_value as f32

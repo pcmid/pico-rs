@@ -11,7 +11,13 @@ use pico_agent::host_input_capture::{
     REL_Y, RawEvdevEvent, SYN_REPORT, SharedCursorPosition, classify_evdev_capabilities,
     is_self_virtual_device,
 };
-use pico_protocol::input::evdev::{BTN_LEFT, KEY_A, KEY_ENTER, KEY_K, KEY_LEFTALT, KEY_LEFTCTRL};
+use pico_protocol::input::evdev::{
+    BTN_BACK, BTN_EXTRA, BTN_FORWARD, BTN_LEFT, BTN_SIDE, KEY_A, KEY_ENTER, KEY_K, KEY_LEFTALT,
+    KEY_LEFTCTRL,
+};
+use pico_protocol::input::{
+    PCH_MOUSE_BTN_BACK, PCH_MOUSE_BTN_FORWARD, PICO_WHEEL_UNITS_PER_DETENT,
+};
 use pico_protocol::messages::{InputDeviceType, MOUSE_MOVE_KEYCODE, MOUSE_WHEEL_KEYCODE};
 
 use super::evdev_fakes::*;
@@ -260,7 +266,7 @@ fn evdev_capability_classification_and_keyd_ebusy_hotplug_hi_res_wheel() {
     );
 
     // Emit BOTH REL_WHEEL(+1) and REL_WHEEL_HI_RES(+120) plus horizontal REL_HWHEEL(-1) + REL_HWHEEL_HI_RES(-120)
-    // in a single SYN_REPORT frame -> MUST coalesce into ONE detent (+100.0, -100.0), NEVER double!
+    // in a single SYN_REPORT frame -> MUST coalesce into ONE detent (+20.0, -20.0), NEVER double!
     {
         let mut g = dongle_mouse.lock().unwrap();
         g.pending_events.push_back(RawEvdevEvent {
@@ -298,20 +304,23 @@ fn evdev_capability_classification_and_keyd_ebusy_hotplug_hi_res_wheel() {
             assert_eq!(ev.keycode, MOUSE_WHEEL_KEYCODE);
             let rel = ev.relative.expect("wheel relative vector");
             assert!(
-                (rel.x + 100.0).abs() < 0.01,
-                "expected -100.0, got {}",
+                (rel.x + PICO_WHEEL_UNITS_PER_DETENT).abs() < 0.01,
+                "expected -{}, got {}",
+                PICO_WHEEL_UNITS_PER_DETENT,
                 rel.x
             );
             assert!(
-                (rel.y - 100.0).abs() < 0.01,
-                "expected +100.0, got {}",
+                (rel.y - PICO_WHEEL_UNITS_PER_DETENT).abs() < 0.01,
+                "expected +{}, got {}",
+                PICO_WHEEL_UNITS_PER_DETENT,
                 rel.y
             );
         }
         other => panic!("expected coalesced wheel InputDeviceEvent, got {other:?}"),
     }
 
-    // Standard REL_WHEEL-only device (keyd virtual pointer) emits +100.0 for REL_WHEEL = +1
+    // Standard REL_WHEEL-only device (keyd virtual pointer) emits +20.0 for REL_WHEEL = +1
+    // and maps side buttons BTN_SIDE/BTN_BACK -> 3 (Back), BTN_EXTRA/BTN_FORWARD -> 4 (Forward).
     {
         let mut g = keyd_ptr.lock().unwrap();
         g.pending_events.push_back(RawEvdevEvent {
@@ -324,16 +333,57 @@ fn evdev_capability_classification_and_keyd_ebusy_hotplug_hi_res_wheel() {
             code: SYN_REPORT,
             value: 0,
         });
+        for &(code, val) in &[
+            (BTN_SIDE as u16, 1),
+            (BTN_SIDE as u16, 0),
+            (BTN_EXTRA as u16, 1),
+            (BTN_EXTRA as u16, 0),
+            (BTN_BACK as u16, 1),
+            (BTN_BACK as u16, 0),
+            (BTN_FORWARD as u16, 1),
+            (BTN_FORWARD as u16, 0),
+        ] {
+            g.pending_events.push_back(RawEvdevEvent {
+                type_: EV_KEY,
+                code,
+                value: val,
+            });
+            g.pending_events.push_back(RawEvdevEvent {
+                type_: EV_SYN,
+                code: SYN_REPORT,
+                value: 0,
+            });
+        }
     }
     engine.poll_device("/dev/input/event21", now, &sink);
-    let std_wheel = sink.drain();
-    assert_eq!(std_wheel.len(), 1);
+    let std_evs = sink.drain();
+    assert_eq!(std_evs.len(), 9);
     assert!(matches!(
-        &std_wheel[0],
+        &std_evs[0],
         HostInputCaptureEvent::InputDevice(ev)
             if ev.keycode == MOUSE_WHEEL_KEYCODE
-                && ev.relative.is_some_and(|r| (r.y - 100.0).abs() < 0.01)
+                && ev.relative.is_some_and(|r| (r.y - PICO_WHEEL_UNITS_PER_DETENT).abs() < 0.01)
     ));
+    let side_btns: Vec<(i32, bool)> = std_evs[1..]
+        .iter()
+        .map(|e| match e {
+            HostInputCaptureEvent::InputDevice(ev) => (ev.keycode, ev.down),
+            other => panic!("expected side button InputDeviceEvent, got {other:?}"),
+        })
+        .collect();
+    assert_eq!(
+        side_btns,
+        vec![
+            (PCH_MOUSE_BTN_BACK, true),
+            (PCH_MOUSE_BTN_BACK, false),
+            (PCH_MOUSE_BTN_FORWARD, true),
+            (PCH_MOUSE_BTN_FORWARD, false),
+            (PCH_MOUSE_BTN_BACK, true),
+            (PCH_MOUSE_BTN_BACK, false),
+            (PCH_MOUSE_BTN_FORWARD, true),
+            (PCH_MOUSE_BTN_FORWARD, false),
+        ]
+    );
 
     // 4) ENODEV on read cleanly unloads disconnected device; IN_DELETE releases grab on removed device
     dongle_mouse.lock().unwrap().disconnect_on_read = true;

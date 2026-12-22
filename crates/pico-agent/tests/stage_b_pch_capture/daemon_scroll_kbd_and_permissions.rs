@@ -6,6 +6,7 @@ use pico_agent::host_input_capture::{
 };
 use pico_ipc::control::DesktopPortalCapabilities;
 use pico_protocol::ch1::{AuthCh1Event, Ch1EventEnvelope};
+use pico_protocol::input::PICO_WHEEL_UNITS_PER_DETENT;
 use pico_protocol::input::evdev::KEY_A;
 use pico_protocol::messages::{
     DynamicCommandEvent, InputDeviceEvent, MOTION_ACTION_HOVER_ENTER, MOTION_ACTION_SCROLL,
@@ -38,7 +39,7 @@ async fn daemon_core_state_b_scroll_anti_drop_and_anti_double_scroll_coordinatio
     // Case 1: Outside desktop window (`in_desktop_window == false`):
     // physical wheel goes ONLY to headset (0 local desktop injection).
     core.handle_host_input_capture_event(HostInputCaptureEvent::InputDevice(
-        InputDeviceEvent::mouse_scroll(0.0, 100.0),
+        InputDeviceEvent::mouse_scroll(0.0, PICO_WHEEL_UNITS_PER_DETENT),
     ));
     tokio::time::sleep(Duration::from_millis(40)).await;
     assert!(
@@ -86,7 +87,7 @@ async fn daemon_core_state_b_scroll_anti_drop_and_anti_double_scroll_coordinatio
     desktop_ops.lock().unwrap().clear();
 
     core.handle_host_input_capture_event(HostInputCaptureEvent::InputDevice(
-        InputDeviceEvent::mouse_scroll(0.0, 100.0),
+        InputDeviceEvent::mouse_scroll(0.0, PICO_WHEEL_UNITS_PER_DETENT),
     ));
     tokio::time::sleep(Duration::from_millis(40)).await;
     assert!(
@@ -141,7 +142,7 @@ async fn daemon_core_state_b_scroll_anti_drop_and_anti_double_scroll_coordinatio
     // Second notch in opposite direction: still strictly single-path (PC -> HMD -> reflected inject).
     desktop_ops.lock().unwrap().clear();
     core.handle_host_input_capture_event(HostInputCaptureEvent::InputDevice(
-        InputDeviceEvent::mouse_scroll(0.0, -100.0),
+        InputDeviceEvent::mouse_scroll(0.0, -PICO_WHEEL_UNITS_PER_DETENT),
     ));
     tokio::time::sleep(Duration::from_millis(30)).await;
     assert!(
@@ -199,11 +200,14 @@ async fn daemon_core_state_b_scroll_anti_drop_and_anti_double_scroll_coordinatio
     );
     ops2.lock().unwrap().clear();
     core2.handle_host_input_capture_event(HostInputCaptureEvent::InputDevice(
-        InputDeviceEvent::mouse_scroll(0.0, -100.0),
+        InputDeviceEvent::mouse_scroll(0.0, -PICO_WHEEL_UNITS_PER_DETENT),
     ));
     peer2.send_auth(
         &mut core2,
-        AuthCh1Event::InputDevice(InputDeviceEvent::mouse_scroll(0.0, -100.0)),
+        AuthCh1Event::InputDevice(InputDeviceEvent::mouse_scroll(
+            0.0,
+            -PICO_WHEEL_UNITS_PER_DETENT,
+        )),
     );
     tokio::time::sleep(Duration::from_millis(40)).await;
     let count2 = ops2
@@ -215,6 +219,30 @@ async fn daemon_core_state_b_scroll_anti_drop_and_anti_double_scroll_coordinatio
     assert_eq!(
         count2, 1,
         "reflected InputDeviceEvent(WHEEL) must inject exactly once with no local pre-injection"
+    );
+
+    // Case 5: Official headset HMD -> PC InputDeviceEvent(keycode=0) mouse wheel & touchpad scroll
+    ops2.lock().unwrap().clear();
+    peer2.send_auth(
+        &mut core2,
+        AuthCh1Event::InputDevice(InputDeviceEvent::hmd_mouse_scroll(0.5, 0.5, 0.0, -1.0)),
+    );
+    peer2.send_auth(
+        &mut core2,
+        AuthCh1Event::InputDevice(InputDeviceEvent::hmd_touchpad_scroll(0.5, 0.5, 60.0, 120.0)),
+    );
+    tokio::time::sleep(Duration::from_millis(40)).await;
+    let reflected_scrolls: Vec<_> = ops2
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|op| matches!(op, DesktopOp::Scroll(_, _)))
+        .cloned()
+        .collect();
+    assert_eq!(
+        reflected_scrolls,
+        vec![DesktopOp::Scroll(0, -75), DesktopOp::Scroll(-50, 100)],
+        "reflected HMD keycode=0 mouse wheel (-0.75) and touchpad (-0.5, +1.0) must inject cleanly"
     );
 }
 

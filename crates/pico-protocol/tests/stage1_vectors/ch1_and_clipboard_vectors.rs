@@ -163,13 +163,13 @@ fn stage1_wire_hex_vectors_for_clipboard_pch_input_and_ch1_classification() {
         vec![0x22, 0x00, 0x2a, 0x00]
     );
     assert_eq!(
-        InputDeviceEvent::mouse_scroll(0.0, -100.0)
+        InputDeviceEvent::mouse_scroll(0.0, -20.0)
             .encode_to_vec()
             .len(),
         13
     );
     assert_eq!(
-        InputDeviceEvent::mouse_scroll(0.0, 200.0)
+        InputDeviceEvent::mouse_scroll(0.0, 40.0)
             .encode_to_vec()
             .len(),
         13
@@ -179,8 +179,16 @@ fn stage1_wire_hex_vectors_for_clipboard_pch_input_and_ch1_classification() {
             device_type: InputDeviceType::Mouse.as_i32(),
             keycode: 0,
             down: true,
-            relative: Some(Point2D { x: 0.0, y: 0.0 }),
-            absolute: Some(Point2D { x: 512.0, y: 384.0 }),
+            relative: Some(Point2D {
+                x: 0.0,
+                y: 0.0,
+                z: 0.0,
+            }),
+            absolute: Some(Point2D {
+                x: 512.0,
+                y: 384.0,
+                z: 0.0,
+            }),
         }
         .encode_to_vec()
         .len(),
@@ -191,8 +199,16 @@ fn stage1_wire_hex_vectors_for_clipboard_pch_input_and_ch1_classification() {
             device_type: InputDeviceType::Mouse.as_i32(),
             keycode: 0,
             down: false,
-            relative: Some(Point2D { x: 0.0, y: 0.0 }),
-            absolute: Some(Point2D { x: 512.0, y: 384.0 }),
+            relative: Some(Point2D {
+                x: 0.0,
+                y: 0.0,
+                z: 0.0,
+            }),
+            absolute: Some(Point2D {
+                x: 512.0,
+                y: 384.0,
+                z: 0.0,
+            }),
         }
         .encode_to_vec()
         .len(),

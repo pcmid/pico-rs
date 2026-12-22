@@ -88,16 +88,17 @@ fn audio_mic_volume_defaults_legacy_deserialization_clamping_and_autoratepanel_w
 #[test]
 fn input_device_types_keycode_maps_and_cursor_styles_roundtrip() {
     use pico_protocol::input::{
-        android_keycode_to_evdev, apple_carbon_to_evdev, evdev, evdev_mouse_button_to_pico,
-        input_device_key_to_evdev, pico_mouse_button_to_evdev, windows_vk_to_evdev,
+        PICO_WHEEL_UNITS_PER_DETENT, android_keycode_to_evdev, apple_carbon_to_evdev, evdev,
+        evdev_mouse_button_to_pico, input_device_key_to_evdev, pico_mouse_button_to_evdev,
+        windows_vk_to_evdev,
     };
     use pico_protocol::messages::{
-        InputDeviceEvent, InputDeviceType, MOTION_ACTION_DOWN, MOTION_ACTION_SCROLL,
-        MOTION_AXIS_VSCROLL, MOUSE_BTN_EXTRA, MOUSE_BTN_LEFT, MOUSE_BTN_MIDDLE, MOUSE_BTN_RIGHT,
-        MOUSE_BTN_SIDE, MOUSE_MOVE_KEYCODE, MOUSE_WHEEL_KEYCODE, MouseCursorStyle,
-        PCH_MOUSE_BTN_BACK, PCH_MOUSE_BTN_FORWARD, PCH_MOUSE_BTN_LEFT, PCH_MOUSE_BTN_MIDDLE,
-        PCH_MOUSE_BTN_RIGHT, PchRequestEvent, XR_SHELL_SOURCE_CONTROLLER_BUTTON,
-        XR_SHELL_SOURCE_DISPLAY_REGION,
+        HMD_MOUSE_SCROLL_KEYCODE, InputDeviceEvent, InputDeviceType, MOTION_ACTION_DOWN,
+        MOTION_ACTION_SCROLL, MOTION_AXIS_VSCROLL, MOUSE_BTN_EXTRA, MOUSE_BTN_LEFT,
+        MOUSE_BTN_MIDDLE, MOUSE_BTN_RIGHT, MOUSE_BTN_SIDE, MOUSE_MOVE_KEYCODE, MOUSE_WHEEL_KEYCODE,
+        MouseCursorStyle, PCH_MOUSE_BTN_BACK, PCH_MOUSE_BTN_FORWARD, PCH_MOUSE_BTN_LEFT,
+        PCH_MOUSE_BTN_MIDDLE, PCH_MOUSE_BTN_RIGHT, PchRequestEvent,
+        XR_SHELL_SOURCE_CONTROLLER_BUTTON, XR_SHELL_SOURCE_DISPLAY_REGION,
     };
 
     // 1) All 6 InputDeviceType values round-trip cleanly
@@ -224,11 +225,34 @@ fn input_device_types_keycode_maps_and_cursor_styles_roundtrip() {
         InputDeviceEvent::decode(move_ev.encode_to_vec().as_slice()).unwrap(),
         move_ev
     );
-    let scroll_in = InputDeviceEvent::mouse_scroll(10.0, -120.0);
+    let scroll_in = InputDeviceEvent::mouse_scroll(0.0, -PICO_WHEEL_UNITS_PER_DETENT);
     assert_eq!(scroll_in.keycode, MOUSE_WHEEL_KEYCODE);
+    assert!((PICO_WHEEL_UNITS_PER_DETENT - 20.0).abs() < f32::EPSILON);
     assert_eq!(
         InputDeviceEvent::decode(scroll_in.encode_to_vec().as_slice()).unwrap(),
         scroll_in
+    );
+    let hmd_wheel = InputDeviceEvent::hmd_mouse_scroll(0.5, 0.25, 0.0, -1.0);
+    assert_eq!(hmd_wheel.keycode, HMD_MOUSE_SCROLL_KEYCODE);
+    assert!(!hmd_wheel.down);
+    assert_eq!(hmd_wheel.relative.unwrap().z, 0.0);
+    assert_eq!(
+        InputDeviceEvent::decode(hmd_wheel.encode_to_vec().as_slice()).unwrap(),
+        hmd_wheel
+    );
+    let hmd_touchpad = InputDeviceEvent::hmd_touchpad_scroll(0.5, 0.25, 30.0, -60.0);
+    assert_eq!(hmd_touchpad.keycode, HMD_MOUSE_SCROLL_KEYCODE);
+    assert!(!hmd_touchpad.down);
+    assert_eq!(hmd_touchpad.relative.unwrap().z, 1.0);
+    let hmd_touchpad_raw = hmd_touchpad.encode_to_vec();
+    assert_eq!(
+        InputDeviceEvent::decode(hmd_touchpad_raw.as_slice()).unwrap(),
+        hmd_touchpad
+    );
+    assert_eq!(
+        hmd_touchpad_raw.len(),
+        hmd_wheel.encode_to_vec().len() + 5 + 5,
+        "z=1.0 adds 5B tag+float in relative and non-zero x adds 5B in absolute"
     );
     // HMD -> PC left button (keycode = 1): 08 01 10 01 18 01
     let hmd_left_btn = InputDeviceEvent::mouse_button(MOUSE_BTN_LEFT, true);
@@ -252,7 +276,9 @@ fn input_device_types_keycode_maps_and_cursor_styles_roundtrip() {
         pch_left_up
     );
 
-    // 5) Asymmetric mouse button maps: HMD -> PC (Android bitmask 1/2/4/8/16) vs PC -> HMD (0..=4: 3=Forward, 4=Back)
+    // 5) Asymmetric mouse button maps: HMD -> PC (Android bitmask 1/2/4/8/16) vs PC -> HMD (0..=4: 3=Back, 4=Forward)
+    assert_eq!(PCH_MOUSE_BTN_BACK, 3);
+    assert_eq!(PCH_MOUSE_BTN_FORWARD, 4);
     assert_eq!(pico_mouse_button_to_evdev(0), None);
     assert_eq!(pico_mouse_button_to_evdev(3), None);
     assert_eq!(
@@ -289,22 +315,10 @@ fn input_device_types_keycode_maps_and_cursor_styles_roundtrip() {
         evdev_mouse_button_to_pico(evdev::BTN_MIDDLE),
         Some(PCH_MOUSE_BTN_MIDDLE)
     );
-    assert_eq!(
-        evdev_mouse_button_to_pico(evdev::BTN_EXTRA),
-        Some(PCH_MOUSE_BTN_FORWARD)
-    );
-    assert_eq!(
-        evdev_mouse_button_to_pico(evdev::BTN_FORWARD),
-        Some(PCH_MOUSE_BTN_FORWARD)
-    );
-    assert_eq!(
-        evdev_mouse_button_to_pico(evdev::BTN_SIDE),
-        Some(PCH_MOUSE_BTN_BACK)
-    );
-    assert_eq!(
-        evdev_mouse_button_to_pico(evdev::BTN_BACK),
-        Some(PCH_MOUSE_BTN_BACK)
-    );
+    assert_eq!(evdev_mouse_button_to_pico(evdev::BTN_SIDE), Some(3));
+    assert_eq!(evdev_mouse_button_to_pico(evdev::BTN_BACK), Some(3));
+    assert_eq!(evdev_mouse_button_to_pico(evdev::BTN_EXTRA), Some(4));
+    assert_eq!(evdev_mouse_button_to_pico(evdev::BTN_FORWARD), Some(4));
 
     // 6) Stateless keyboard keycode mapping across all 4 source schemes -> Linux evdev
     assert_eq!(
@@ -320,18 +334,22 @@ fn input_device_types_keycode_maps_and_cursor_styles_roundtrip() {
     assert_eq!(windows_vk_to_evdev(0x0D), Some(evdev::KEY_ENTER));
     assert_eq!(windows_vk_to_evdev(0xA0), Some(evdev::KEY_LEFTSHIFT));
     assert_eq!(windows_vk_to_evdev(0xA3), Some(evdev::KEY_RIGHTCTRL));
+    assert_eq!(windows_vk_to_evdev(0xA6), Some(evdev::KEY_BACK));
+    assert_eq!(windows_vk_to_evdev(0xA7), Some(evdev::KEY_FORWARD));
     assert_eq!(windows_vk_to_evdev(0x7B), Some(evdev::KEY_F12));
     assert_eq!(apple_carbon_to_evdev(0x00), Some(evdev::KEY_A));
     assert_eq!(apple_carbon_to_evdev(0x24), Some(evdev::KEY_ENTER));
     assert_eq!(apple_carbon_to_evdev(0x35), Some(evdev::KEY_ESC));
     assert_eq!(apple_carbon_to_evdev(0x37), Some(evdev::KEY_LEFTMETA));
     assert_eq!(apple_carbon_to_evdev(0x7B), Some(evdev::KEY_LEFT));
+    assert_eq!(android_keycode_to_evdev(4), Some(evdev::KEY_BACK));
     assert_eq!(android_keycode_to_evdev(29), Some(evdev::KEY_A));
     assert_eq!(android_keycode_to_evdev(54), Some(evdev::KEY_Z));
     assert_eq!(android_keycode_to_evdev(66), Some(evdev::KEY_ENTER));
     assert_eq!(android_keycode_to_evdev(67), Some(evdev::KEY_BACKSPACE));
     assert_eq!(android_keycode_to_evdev(111), Some(evdev::KEY_ESC));
     assert_eq!(android_keycode_to_evdev(113), Some(evdev::KEY_LEFTCTRL));
+    assert_eq!(android_keycode_to_evdev(125), Some(evdev::KEY_FORWARD));
     assert_eq!(android_keycode_to_evdev(131), Some(evdev::KEY_F1));
     assert_eq!(
         input_device_key_to_evdev(InputDeviceType::KeyboardWindows, 0x4B),
@@ -396,7 +414,7 @@ fn stage_b_pch_input_scroll_buttons_and_native_wire_config() {
     };
     use pico_protocol::messages::{InputDeviceEvent, PchRequestEvent};
 
-    // 1) PC -> HMD (0-based) evdev mouse button mapping including BTN_BACK (4) / BTN_FORWARD (3)
+    // 1) PC -> HMD (0-based) evdev mouse button mapping including BTN_BACK (3) / BTN_FORWARD (4)
     assert_eq!(
         InputDeviceEvent::mouse_button_evdev(evdev::BTN_LEFT, true),
         Some(InputDeviceEvent::mouse_button(PCH_MOUSE_BTN_LEFT, true))
@@ -427,8 +445,8 @@ fn stage_b_pch_input_scroll_buttons_and_native_wire_config() {
     );
     assert_eq!(InputDeviceEvent::mouse_button_evdev(0xFFFF, true), None);
 
-    // 2) Scroll 13B exact Stage 1 wire match
-    let scroll_v = InputDeviceEvent::mouse_scroll(0.0, 100.0);
+    // 2) Scroll 13B exact Stage 1/2 wire match with official 20.0 units/detent
+    let scroll_v = InputDeviceEvent::mouse_scroll(0.0, 20.0);
     assert_eq!(scroll_v.encode_to_vec().len(), 13);
 
     // 3) PchRequestEvent::exit / enter enforce non-zero cursor_screen_object_id and clamped coords

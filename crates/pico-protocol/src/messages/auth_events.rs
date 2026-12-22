@@ -1,5 +1,5 @@
 use super::common_and_handshake::{
-    InputDeviceType, MOUSE_MOVE_KEYCODE, MOUSE_WHEEL_KEYCODE, RpcResult,
+    HMD_MOUSE_SCROLL_KEYCODE, InputDeviceType, MOUSE_MOVE_KEYCODE, MOUSE_WHEEL_KEYCODE, RpcResult,
 };
 
 // =============================================================================
@@ -309,6 +309,8 @@ pub struct Point2D {
     pub x: f32,
     #[prost(float, tag = "2")]
     pub y: f32,
+    #[prost(float, tag = "3")]
+    pub z: f32,
 }
 
 #[derive(Clone, PartialEq, prost::Message)]
@@ -335,8 +337,16 @@ impl InputDeviceEvent {
             device_type: InputDeviceType::KeyboardReset.as_i32(),
             keycode: 0,
             down: false,
-            relative: Some(Point2D { x: 0.0, y: 0.0 }),
-            absolute: Some(Point2D { x: 0.0, y: 0.0 }),
+            relative: Some(Point2D {
+                x: 0.0,
+                y: 0.0,
+                z: 0.0,
+            }),
+            absolute: Some(Point2D {
+                x: 0.0,
+                y: 0.0,
+                z: 0.0,
+            }),
         }
     }
 
@@ -359,7 +369,11 @@ impl InputDeviceEvent {
             device_type: InputDeviceType::Mouse.as_i32(),
             keycode: MOUSE_MOVE_KEYCODE,
             down: false,
-            relative: Some(Point2D { x: dx, y: dy }),
+            relative: Some(Point2D {
+                x: dx,
+                y: dy,
+                z: 0.0,
+            }),
             absolute: None,
         }
     }
@@ -387,8 +401,53 @@ impl InputDeviceEvent {
             relative: Some(Point2D {
                 x: delta_x,
                 y: delta_y,
+                z: 0.0,
             }),
-            absolute: Some(Point2D { x: 0.0, y: 0.0 }),
+            absolute: Some(Point2D {
+                x: 0.0,
+                y: 0.0,
+                z: 0.0,
+            }),
+        }
+    }
+
+    /// Construct an `HMD -> PC` mouse wheel scroll event (`keycode = 0`, `relative.z = 0.0`,
+    /// `absolute = (hscroll, vscroll, 0.0)`).
+    pub fn hmd_mouse_scroll(norm_x: f32, norm_y: f32, hscroll: f32, vscroll: f32) -> Self {
+        Self {
+            device_type: InputDeviceType::Mouse.as_i32(),
+            keycode: HMD_MOUSE_SCROLL_KEYCODE,
+            down: false,
+            relative: Some(Point2D {
+                x: norm_x,
+                y: norm_y,
+                z: 0.0,
+            }),
+            absolute: Some(Point2D {
+                x: hscroll,
+                y: vscroll,
+                z: 0.0,
+            }),
+        }
+    }
+
+    /// Construct an `HMD -> PC` touchpad scroll event (`keycode = 0`, `relative.z = 1.0`,
+    /// `absolute = (hscroll_px, vscroll_px, 0.0)`).
+    pub fn hmd_touchpad_scroll(norm_x: f32, norm_y: f32, delta_x: f32, delta_y: f32) -> Self {
+        Self {
+            device_type: InputDeviceType::Mouse.as_i32(),
+            keycode: HMD_MOUSE_SCROLL_KEYCODE,
+            down: false,
+            relative: Some(Point2D {
+                x: norm_x,
+                y: norm_y,
+                z: 1.0,
+            }),
+            absolute: Some(Point2D {
+                x: delta_x,
+                y: delta_y,
+                z: 0.0,
+            }),
         }
     }
 }

@@ -4,15 +4,15 @@ use std::time::Duration;
 
 use pico_protocol::input::evdev::BTN_LEFT;
 use pico_protocol::input::{
-    MOTION_AXIS_HSCROLL, PICO_WHEEL_UNITS_PER_DETENT, input_device_key_to_evdev,
-    pico_mouse_button_to_evdev,
+    MOTION_AXIS_HSCROLL, PICO_WHEEL_UNITS_PER_DETENT, SCROLL_VALUE120_PER_DETENT,
+    input_device_key_to_evdev, pico_mouse_button_to_evdev,
 };
 use pico_protocol::messages::{
-    InputDeviceEvent, InputDeviceType, MOTION_ACTION_BUTTON_PRESS, MOTION_ACTION_BUTTON_RELEASE,
-    MOTION_ACTION_CANCEL, MOTION_ACTION_DOWN, MOTION_ACTION_HOVER_ENTER, MOTION_ACTION_HOVER_EXIT,
-    MOTION_ACTION_HOVER_MOVE, MOTION_ACTION_MOVE, MOTION_ACTION_SCROLL, MOTION_ACTION_UP,
-    MOUSE_MOVE_KEYCODE, MOUSE_WHEEL_KEYCODE, MotionEvent, XR_SHELL_SOURCE_DISPLAY_REGION,
-    XrShellInputButtonEvent,
+    HMD_MOUSE_SCROLL_KEYCODE, InputDeviceEvent, InputDeviceType, MOTION_ACTION_BUTTON_PRESS,
+    MOTION_ACTION_BUTTON_RELEASE, MOTION_ACTION_CANCEL, MOTION_ACTION_DOWN,
+    MOTION_ACTION_HOVER_ENTER, MOTION_ACTION_HOVER_EXIT, MOTION_ACTION_HOVER_MOVE,
+    MOTION_ACTION_MOVE, MOTION_ACTION_SCROLL, MOTION_ACTION_UP, MOUSE_MOVE_KEYCODE,
+    MOUSE_WHEEL_KEYCODE, MotionEvent, XR_SHELL_SOURCE_DISPLAY_REGION, XrShellInputButtonEvent,
 };
 
 use super::types::{
@@ -290,6 +290,33 @@ impl DesktopInputInjector {
                 self.release_all_pressed();
             }
             InputDeviceType::Mouse => match ev.keycode {
+                HMD_MOUSE_SCROLL_KEYCODE if !ev.down => {
+                    let is_touchpad = ev
+                        .relative
+                        .is_some_and(|pt| pt.z.is_finite() && (pt.z as i32) == 1);
+                    let (dx, dy) = ev.absolute.as_ref().map_or((0.0, 0.0), |pt| {
+                        if is_touchpad {
+                            let dx = if pt.x.is_finite() {
+                                -pt.x / SCROLL_VALUE120_PER_DETENT
+                            } else {
+                                0.0
+                            };
+                            let dy = if pt.y.is_finite() {
+                                pt.y / SCROLL_VALUE120_PER_DETENT
+                            } else {
+                                0.0
+                            };
+                            (dx, dy)
+                        } else {
+                            let dx = -convert_hmd_mouse_wheel_axis_to_detents(pt.x);
+                            let dy = convert_hmd_mouse_wheel_axis_to_detents(pt.y);
+                            (dx, dy)
+                        }
+                    });
+                    if dx.abs() > f32::EPSILON || dy.abs() > f32::EPSILON {
+                        self.send_cmd(DesktopInputCommand::PointerScroll { dx, dy }, false);
+                    }
+                }
                 MOUSE_MOVE_KEYCODE => {
                     let abs_pt = ev.absolute.as_ref().filter(|pt| {
                         pt.x.is_finite() && pt.y.is_finite() && (pt.x != 0.0 || pt.y != 0.0)
@@ -416,4 +443,23 @@ impl Drop for DesktopInputInjector {
     fn drop(&mut self) {
         self.shutdown();
     }
+}
+
+/// Convert an `HMD -> PC` mouse wheel axis value (`InputDeviceEvent { keycode: 0, relative.z != 1 }`)
+/// into logical wheel detents (`1.0` = 120 Windows wheel units).
+///
+/// Matches the official desktop receiver scaling curve:
+/// `win_delta = round_away_from_zero(copysign(((abs(v) * 10 + 29) / 13) * 30, v))`
+/// divided by `120.0` units per detent.
+fn convert_hmd_mouse_wheel_axis_to_detents(value: f32) -> f32 {
+    if !value.is_finite() || value == 0.0 {
+        return 0.0;
+    }
+    let scaled = ((((value.abs() * 10.0) + 29.0) / 13.0) * 30.0).copysign(value);
+    let win_delta = if scaled > 0.0 {
+        scaled.ceil()
+    } else {
+        scaled.floor()
+    };
+    win_delta / SCROLL_VALUE120_PER_DETENT
 }

@@ -41,6 +41,7 @@ xkb_keycodes "evdev_pico_us" {
     <END>  = 115; <DOWN> = 116; <PGDN> = 117; <INS>  = 118; <DELE> = 119;
     <PAUS> = 127;
     <LWIN> = 133; <RWIN> = 134; <MENU> = 135;
+    <I166> = 166; <I167> = 167;
 };
 
 xkb_types "basic_pico" {
@@ -157,6 +158,8 @@ xkb_symbols "us_pico" {
     key <LWIN> { [ Super_L ] };
     key <RWIN> { [ Super_R ] };
     key <MENU> { [ Menu ] };
+    key <I166> { [ XF86Back ] };
+    key <I167> { [ XF86Forward ] };
 
     key <FK01> { [ F1 ] };
     key <FK02> { [ F2 ] };

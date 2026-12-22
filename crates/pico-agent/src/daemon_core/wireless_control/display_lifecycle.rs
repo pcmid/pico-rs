@@ -6,7 +6,7 @@ use pico_protocol::messages::{
     SetDisplayResolutionRequest, SetDisplayResolutionResponse,
 };
 
-use crate::connection_slot::{AuthorizedSession, MAX_VIRTUAL_DISPLAYS};
+use crate::connection_slot::MAX_VIRTUAL_DISPLAYS;
 use crate::daemon_core::{DaemonCore, VirtualDisplayAsyncCompleted};
 use crate::virtual_display::{
     DEFAULT_VIRTUAL_DISPLAY_HEIGHT, DEFAULT_VIRTUAL_DISPLAY_WIDTH, ManagedVirtualDisplay,
@@ -27,7 +27,7 @@ impl DaemonCore {
             if session.virtual_displays.len() + session.in_flight_vdisp_creates.len()
                 >= MAX_VIRTUAL_DISPLAYS
             {
-                Err(AuthorizedSession::reject_add_virtual_display(
+                Err(session.reject_add_virtual_display_envelopes(
                     &req.request_id,
                     "Virtual display limit reached",
                 ))
@@ -37,7 +37,7 @@ impl DaemonCore {
                     request_id = %req.request_id,
                     "rejected AddVirtualDisplayRequest: no standard virtual display backend is available in current desktop session"
                 );
-                Err(AuthorizedSession::reject_add_virtual_display(
+                Err(session.reject_add_virtual_display_envelopes(
                     &req.request_id,
                     "Virtual display creation is not supported in the current desktop environment",
                 ))
@@ -55,8 +55,10 @@ impl DaemonCore {
         let (session_gen, slot_display_id, requested_name, suggested_origin_x, frame_rate) =
             match allocated {
                 Ok(tuple) => tuple,
-                Err(reject) => {
-                    self.send_ch1_envelope(&reject);
+                Err(reject_envelopes) => {
+                    for env in reject_envelopes {
+                        self.send_ch1_envelope(&env);
+                    }
                     return;
                 }
             };
@@ -144,11 +146,18 @@ impl DaemonCore {
                     %err,
                     "failed to create standard dynamic virtual display"
                 );
-                let reject = AuthorizedSession::reject_add_virtual_display(
-                    &request_id,
-                    format!("Virtual display creation failed: {err}"),
-                );
-                self.send_ch1_envelope(&reject);
+                let reject_envelopes = self
+                    .authorized_session()
+                    .map(|session| {
+                        session.reject_add_virtual_display_envelopes(
+                            &request_id,
+                            format!("Virtual display creation failed: {err}"),
+                        )
+                    })
+                    .unwrap_or_default();
+                for env in reject_envelopes {
+                    self.send_ch1_envelope(&env);
+                }
                 return;
             }
         };

@@ -238,8 +238,8 @@ impl UinputDesktopInputBackend {
             }
         }
 
-        // Standard mouse buttons BTN_LEFT (0x110) ..= BTN_EXTRA (0x114)
-        for btn in 0x110..=0x114 {
+        // Standard mouse buttons BTN_LEFT (0x110) ..= BTN_TASK (0x117)
+        for btn in 0x110..=0x117 {
             set_bit(UI_SET_KEYBIT, btn)?;
         }
         // Standard keyboard keys 1..=248

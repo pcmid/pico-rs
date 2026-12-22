@@ -141,7 +141,8 @@ async fn unsupported_environment_honestly_rejects_add_virtual_display_without_di
         other => panic!("expected StartDisplayStreamingResponse, got {other:?}"),
     }
 
-    // Request AddVirtualDisplay -> MUST fail honestly without UpdateDisplayEvent or fake screen
+    // Request AddVirtualDisplay -> MUST fail honestly, immediately follow with unchanged
+    // UpdateDisplayLayoutEvent (to clear official headset spinner), and emit NO UpdateDisplayEvent.
     hmd.send_ch1(&Ch1EventEnvelope::Auth(
         AuthCh1Event::AddVirtualDisplayRequest(AddVirtualDisplayRequest {
             request_id: "niri-vdisp-reject".to_owned(),
@@ -163,6 +164,17 @@ async fn unsupported_environment_honestly_rejects_add_virtual_display_without_di
             );
         }
         other => panic!("expected AddVirtualDisplayResponse failure, got {other:?}"),
+    }
+
+    // Confirm unchanged UpdateDisplayLayoutEvent follows immediately so headset UI stops spinning
+    match hmd.recv_ch1().await {
+        Ch1EventEnvelope::Auth(AuthCh1Event::UpdateDisplayLayout(layout)) => {
+            assert_eq!(layout.display_info.len(), 1);
+            assert_eq!(layout.display_info[0].display_id, "phys_dp1");
+        }
+        other => panic!(
+            "expected unchanged UpdateDisplayLayoutEvent after AddVirtualDisplay rejection, got {other:?}"
+        ),
     }
 
     // Confirm NO UpdateDisplayEvent is emitted
@@ -496,4 +508,188 @@ async fn async_slow_virtual_display_create_and_resize_do_not_block_daemon_core_a
     .expect("orphaned virtual output created after disconnect MUST be automatically rolled back");
 
     agent.shutdown().await;
+}
+
+#[derive(Debug)]
+struct FailingVirtualOutputProvider;
+
+impl VirtualOutputProvider for FailingVirtualOutputProvider {
+    fn backend_kind(&self) -> VirtualDisplayBackendKind {
+        VirtualDisplayBackendKind::XdgPortalScreenCastVirtual
+    }
+
+    fn backend_name(&self) -> &'static str {
+        "Failing Test Virtual Output Provider"
+    }
+
+    fn create_output(
+        &self,
+        _req: &VirtualOutputCreateRequest,
+    ) -> Result<CreatedVirtualOutput, VirtualDisplayError> {
+        Err(VirtualDisplayError::Ipc(
+            "simulated virtual output creation failure".to_owned(),
+        ))
+    }
+
+    fn resize_output(
+        &self,
+        _handle: &str,
+        _width: u32,
+        _height: u32,
+        _refresh_hz: u32,
+    ) -> Result<VirtualOutputResolution, VirtualDisplayError> {
+        Err(VirtualDisplayError::Unsupported)
+    }
+
+    fn capture_handle(
+        &self,
+        _handle: &str,
+    ) -> Result<VirtualDisplayCaptureHandle, VirtualDisplayError> {
+        Err(VirtualDisplayError::Unsupported)
+    }
+
+    fn destroy_output(&self, _handle: &str) -> Result<(), VirtualDisplayError> {
+        Ok(())
+    }
+
+    fn destroy_all(&self) {}
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn rejected_add_virtual_display_emits_unchanged_layout_on_provider_error_limit_and_skips_when_empty()
+ {
+    // 1) Provider creation failure -> failed AddVirtualDisplayResponse + unchanged UpdateDisplayLayoutEvent
+    {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut cfg = base_isolated_config(&tmp, "vdisp-fail-layout");
+        cfg.virtual_display_provider =
+            Some(Arc::new(FailingVirtualOutputProvider) as Arc<dyn VirtualOutputProvider>);
+        let agent = start_agent_runtime(cfg).await.unwrap();
+        let mut hmd = MockHeadsetClient::connect_and_authorize(agent.main_tcp_addr).await;
+
+        hmd.send_ch1(&Ch1EventEnvelope::Auth(
+            AuthCh1Event::AddVirtualDisplayRequest(AddVirtualDisplayRequest {
+                request_id: "provider-err-req".to_owned(),
+                frame_rate: 90,
+            }),
+        ))
+        .await;
+        match hmd.recv_ch1().await {
+            Ch1EventEnvelope::Auth(AuthCh1Event::AddVirtualDisplayResponse(resp)) => {
+                assert_eq!(resp.request_id, "provider-err-req");
+                assert_ne!(resp.result.unwrap().result_code, 0);
+                assert!(resp.display_info.is_none());
+            }
+            other => panic!("expected failed AddVirtualDisplayResponse, got {other:?}"),
+        }
+        match hmd.recv_ch1().await {
+            Ch1EventEnvelope::Auth(AuthCh1Event::UpdateDisplayLayout(layout)) => {
+                assert_eq!(layout.display_info.len(), 1);
+                assert_eq!(layout.display_info[0].display_id, "phys_dp1");
+            }
+            other => panic!(
+                "expected unchanged UpdateDisplayLayoutEvent after provider create error, got {other:?}"
+            ),
+        }
+        assert!(
+            hmd.try_recv_ch1(Duration::from_millis(120)).await.is_none(),
+            "provider error rejection must NOT emit UpdateDisplayEvent"
+        );
+        agent.shutdown().await;
+    }
+
+    // 2) Virtual display limit reached (MAX_VIRTUAL_DISPLAYS = 3) -> failed response + unchanged
+    //    UpdateDisplayLayoutEvent containing 1 physical + 3 virtual displays.
+    {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut cfg = base_isolated_config(&tmp, "vdisp-limit-layout");
+        cfg.virtual_display_provider = Some(Arc::new(DelayedVirtualOutputProvider::new(
+            Duration::from_millis(5),
+        )) as Arc<dyn VirtualOutputProvider>);
+        let agent = start_agent_runtime(cfg).await.unwrap();
+        let mut hmd = MockHeadsetClient::connect_and_authorize(agent.main_tcp_addr).await;
+
+        for idx in 0..pico_agent::connection_slot::MAX_VIRTUAL_DISPLAYS {
+            hmd.send_ch1(&Ch1EventEnvelope::Auth(
+                AuthCh1Event::AddVirtualDisplayRequest(AddVirtualDisplayRequest {
+                    request_id: format!("limit-ok-{idx}"),
+                    frame_rate: 90,
+                }),
+            ))
+            .await;
+            match hmd.recv_ch1().await {
+                Ch1EventEnvelope::Auth(AuthCh1Event::AddVirtualDisplayResponse(resp)) => {
+                    assert_eq!(resp.result.unwrap().result_code, 0);
+                }
+                other => panic!("expected successful AddVirtualDisplayResponse, got {other:?}"),
+            }
+            match hmd.recv_ch1().await {
+                Ch1EventEnvelope::Auth(AuthCh1Event::UpdateDisplay(upd)) => {
+                    assert!(upd.add_flag);
+                }
+                other => panic!("expected UpdateDisplay(add=true), got {other:?}"),
+            }
+        }
+
+        hmd.send_ch1(&Ch1EventEnvelope::Auth(
+            AuthCh1Event::AddVirtualDisplayRequest(AddVirtualDisplayRequest {
+                request_id: "limit-exceeded".to_owned(),
+                frame_rate: 90,
+            }),
+        ))
+        .await;
+        match hmd.recv_ch1().await {
+            Ch1EventEnvelope::Auth(AuthCh1Event::AddVirtualDisplayResponse(resp)) => {
+                assert_eq!(resp.request_id, "limit-exceeded");
+                assert_ne!(resp.result.unwrap().result_code, 0);
+                assert!(resp.display_info.is_none());
+            }
+            other => panic!("expected limit-reached AddVirtualDisplayResponse, got {other:?}"),
+        }
+        match hmd.recv_ch1().await {
+            Ch1EventEnvelope::Auth(AuthCh1Event::UpdateDisplayLayout(layout)) => {
+                assert_eq!(
+                    layout.display_info.len(),
+                    1 + pico_agent::connection_slot::MAX_VIRTUAL_DISPLAYS
+                );
+                assert_eq!(layout.display_info[0].display_id, "phys_dp1");
+            }
+            other => panic!(
+                "expected unchanged UpdateDisplayLayoutEvent after limit rejection, got {other:?}"
+            ),
+        }
+        assert!(hmd.try_recv_ch1(Duration::from_millis(120)).await.is_none());
+        agent.shutdown().await;
+    }
+
+    // 3) Zero active displays -> emit ONLY failed AddVirtualDisplayResponse (no empty/fake layout).
+    {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut cfg = base_isolated_config(&tmp, "vdisp-empty-layout");
+        cfg.physical_displays_override = Some(Vec::new());
+        cfg.virtual_display_provider = None;
+        let agent = start_agent_runtime(cfg).await.unwrap();
+        let mut hmd = MockHeadsetClient::connect_and_authorize(agent.main_tcp_addr).await;
+
+        hmd.send_ch1(&Ch1EventEnvelope::Auth(
+            AuthCh1Event::AddVirtualDisplayRequest(AddVirtualDisplayRequest {
+                request_id: "empty-reject".to_owned(),
+                frame_rate: 60,
+            }),
+        ))
+        .await;
+        match hmd.recv_ch1().await {
+            Ch1EventEnvelope::Auth(AuthCh1Event::AddVirtualDisplayResponse(resp)) => {
+                assert_eq!(resp.request_id, "empty-reject");
+                assert_ne!(resp.result.unwrap().result_code, 0);
+                assert!(resp.display_info.is_none());
+            }
+            other => panic!("expected failed AddVirtualDisplayResponse, got {other:?}"),
+        }
+        assert!(
+            hmd.try_recv_ch1(Duration::from_millis(120)).await.is_none(),
+            "zero-display session must NOT emit an empty or fake UpdateDisplayLayoutEvent"
+        );
+        agent.shutdown().await;
+    }
 }

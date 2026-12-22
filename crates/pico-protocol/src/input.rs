@@ -116,6 +116,8 @@ pub mod evdev {
     pub const KEY_LEFTMETA: u16 = 125;
     pub const KEY_RIGHTMETA: u16 = 126;
     pub const KEY_COMPOSE: u16 = 127;
+    pub const KEY_BACK: u16 = 158;
+    pub const KEY_FORWARD: u16 = 159;
     pub const KEY_NEXTSONG: u16 = 163;
     pub const KEY_PLAYPAUSE: u16 = 164;
     pub const KEY_PREVIOUSSONG: u16 = 165;
@@ -226,12 +228,12 @@ pub const MOUSE_BTN_SIDE: i32 = 8;
 pub const MOUSE_BTN_EXTRA: i32 = 16;
 
 /// `PC -> HMD` (PCH) PICO `InputDeviceEvent` 鼠标按键线缆编号（`device_type = Mouse (1)`，0-based）。
-/// 对齐头显 `ReverseControlProcessor`：`0=Left, 1=Right, 2=Middle, 3=Forward(0x116), 4=Back(0x115)`。
+/// 对齐头显 `ReverseControlProcessor` 与官方 Windows 发送端：`0=Left(0x110), 1=Right(0x111), 2=Middle(0x112), 3=Back(0x116/278), 4=Forward(0x115/277)`。
 pub const PCH_MOUSE_BTN_LEFT: i32 = 0;
 pub const PCH_MOUSE_BTN_RIGHT: i32 = 1;
 pub const PCH_MOUSE_BTN_MIDDLE: i32 = 2;
-pub const PCH_MOUSE_BTN_FORWARD: i32 = 3;
-pub const PCH_MOUSE_BTN_BACK: i32 = 4;
+pub const PCH_MOUSE_BTN_BACK: i32 = 3;
+pub const PCH_MOUSE_BTN_FORWARD: i32 = 4;
 
 /// Android `MotionEvent` axis codes used in `MotionEvent.axis_type`.
 pub const MOTION_AXIS_VSCROLL: i32 = 9;
@@ -239,7 +241,7 @@ pub const MOTION_AXIS_HSCROLL: i32 = 10;
 
 /// 将入站 `HMD -> PC` PICO `InputDeviceEvent` 鼠标按键位掩码（`1/2/4/8/16`，或透传 Linux `BTN_*`）映射为 Linux evdev 按键码。
 ///
-/// 注：`keycode = 0`、`MOUSE_MOVE_KEYCODE (100)` 与 `MOUSE_WHEEL_KEYCODE (101)` 非按键码，返回 `None`。
+/// 注：`keycode = 0`（`HMD_MOUSE_SCROLL_KEYCODE`）、`MOUSE_MOVE_KEYCODE (100)` 与 `MOUSE_WHEEL_KEYCODE (101)` 非按键码，返回 `None`。
 pub const fn pico_mouse_button_to_evdev(keycode: i32) -> Option<u32> {
     match keycode {
         MOUSE_BTN_LEFT => Some(evdev::BTN_LEFT),
@@ -252,20 +254,20 @@ pub const fn pico_mouse_button_to_evdev(keycode: i32) -> Option<u32> {
     }
 }
 
-/// 将 Linux evdev 鼠标按键（`BTN_LEFT..=BTN_FORWARD`）映射为出站 `PC -> HMD` (PCH) 线缆编号（`0..=4`）。
+/// 将 Linux evdev 鼠标按键（`BTN_LEFT..=BTN_BACK`）映射为出站 `PC -> HMD` (PCH) 线缆编号（`0..=4`）。
 pub const fn evdev_mouse_button_to_pico(evdev_btn: u32) -> Option<i32> {
     match evdev_btn {
         evdev::BTN_LEFT => Some(PCH_MOUSE_BTN_LEFT),
         evdev::BTN_RIGHT => Some(PCH_MOUSE_BTN_RIGHT),
         evdev::BTN_MIDDLE => Some(PCH_MOUSE_BTN_MIDDLE),
-        evdev::BTN_EXTRA | evdev::BTN_FORWARD => Some(PCH_MOUSE_BTN_FORWARD),
         evdev::BTN_SIDE | evdev::BTN_BACK => Some(PCH_MOUSE_BTN_BACK),
+        evdev::BTN_EXTRA | evdev::BTN_FORWARD => Some(PCH_MOUSE_BTN_FORWARD),
         _ => None,
     }
 }
 
-/// PICO wire wheel units per single mouse wheel detent (aligned with Stage 1 pcap ±100/±200 values).
-pub const PICO_WHEEL_UNITS_PER_DETENT: f32 = 100.0;
+/// PICO wire wheel units per single mouse wheel detent (aligned with official `20.0` per detent).
+pub const PICO_WHEEL_UNITS_PER_DETENT: f32 = 20.0;
 /// Wayland v8 `axis_value120` / libei `scroll_discrete` units corresponding to one wheel detent.
 pub const SCROLL_VALUE120_PER_DETENT: f32 = 120.0;
 
@@ -397,6 +399,8 @@ pub const fn windows_vk_to_evdev(vk: i32) -> Option<u16> {
         0xA3 => Some(KEY_RIGHTCTRL),    // VK_RCONTROL
         0xA4 => Some(KEY_LEFTALT),      // VK_LMENU
         0xA5 => Some(KEY_RIGHTALT),     // VK_RMENU
+        0xA6 => Some(KEY_BACK),         // VK_BROWSER_BACK
+        0xA7 => Some(KEY_FORWARD),      // VK_BROWSER_FORWARD
         0xAD => Some(KEY_MUTE),         // VK_VOLUME_MUTE
         0xAE => Some(KEY_VOLUMEDOWN),   // VK_VOLUME_DOWN
         0xAF => Some(KEY_VOLUMEUP),     // VK_VOLUME_UP
@@ -545,6 +549,7 @@ pub const fn apple_carbon_to_evdev(keycode: i32) -> Option<u16> {
 pub const fn android_keycode_to_evdev(keycode: i32) -> Option<u16> {
     use evdev::*;
     match keycode {
+        4 => Some(KEY_BACK),          // AKEYCODE_BACK
         7 => Some(KEY_0),             // AKEYCODE_0
         8 => Some(KEY_1),             // AKEYCODE_1
         9 => Some(KEY_2),             // AKEYCODE_2
@@ -626,6 +631,7 @@ pub const fn android_keycode_to_evdev(keycode: i32) -> Option<u16> {
         122 => Some(KEY_HOME),        // AKEYCODE_MOVE_HOME
         123 => Some(KEY_END),         // AKEYCODE_MOVE_END
         124 => Some(KEY_INSERT),      // AKEYCODE_INSERT
+        125 => Some(KEY_FORWARD),     // AKEYCODE_FORWARD
         131 => Some(KEY_F1),          // AKEYCODE_F1
         132 => Some(KEY_F2),          // AKEYCODE_F2
         133 => Some(KEY_F3),          // AKEYCODE_F3

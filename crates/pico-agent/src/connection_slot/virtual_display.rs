@@ -170,6 +170,39 @@ impl AuthorizedSession {
         ))
     }
 
+    /// Build the ordered envelopes emitted when rejecting `AddVirtualDisplayRequest`:
+    /// 1. Failed `AddVirtualDisplayResponse` (`result_code = -1`, `display_info = None`);
+    /// 2. If this session currently has active displays, an unchanged `UpdateDisplayLayoutEvent`
+    ///    carrying those displays so the official headset UI refreshes its display state and clears
+    ///    the `CREATING` spinner without disrupting existing streams.
+    pub fn reject_add_virtual_display_envelopes(
+        &self,
+        request_id: &str,
+        reason: impl Into<String>,
+    ) -> Vec<Ch1EventEnvelope> {
+        let mut envelopes = vec![Self::reject_add_virtual_display(request_id, reason)];
+        if !self.physical_displays.is_empty() || !self.virtual_displays.is_empty() {
+            let mut display_info: Vec<DisplayInfo> = self
+                .physical_displays
+                .iter()
+                .map(PhysicalDisplayInfo::to_wire_display_info)
+                .collect();
+            for (idx, desc) in self.virtual_displays.iter().enumerate() {
+                display_info.push(
+                    VirtualDisplayRecord {
+                        desc: desc.clone(),
+                        display_name: self.virtual_display_name_for(&desc.display_id, idx),
+                    }
+                    .to_wire_display_info(),
+                );
+            }
+            envelopes.push(Ch1EventEnvelope::Auth(AuthCh1Event::UpdateDisplayLayout(
+                UpdateDisplayLayoutEvent { display_info },
+            )));
+        }
+        envelopes
+    }
+
     /// Register a real compositor-backed virtual display and emit the Stage 1/2 wire pair:
     /// ① `AddVirtualDisplayResponse(Success)` -> ② `UpdateDisplayEvent(add_flag=true)`.
     pub fn register_virtual_display(
@@ -269,10 +302,10 @@ impl AuthorizedSession {
         req: &AddVirtualDisplayRequest,
     ) -> Vec<Ch1EventEnvelope> {
         // Never fabricate a fake virtual display without a real standard virtual output backend.
-        vec![Self::reject_add_virtual_display(
+        self.reject_add_virtual_display_envelopes(
             &req.request_id,
             "Virtual display creation is not supported in the current desktop environment",
-        )]
+        )
     }
 
     pub fn handle_set_display_resolution(

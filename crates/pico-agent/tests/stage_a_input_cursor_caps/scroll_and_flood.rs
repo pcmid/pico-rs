@@ -8,11 +8,16 @@ use pico_agent::capabilities::{encode_wl_message, encode_wl_string};
 use pico_agent::desktop_input::{
     DesktopInputBackend, DesktopInputInjector, DesktopInputTier, DisplayTargetGeometry,
     EiInputClient, WaylandVirtualInputBackend, normalize_motion_scroll_detents,
+    standard_us_evdev_xkb_keymap,
 };
-use pico_protocol::input::evdev::{BTN_LEFT, KEY_A};
-use pico_protocol::input::{MOTION_AXIS_HSCROLL, MOTION_AXIS_VSCROLL, PICO_WHEEL_UNITS_PER_DETENT};
+use pico_protocol::input::evdev::{BTN_EXTRA, BTN_LEFT, BTN_SIDE, KEY_A, KEY_BACK, KEY_FORWARD};
+use pico_protocol::input::{
+    MOTION_AXIS_HSCROLL, MOTION_AXIS_VSCROLL, MOUSE_BTN_EXTRA, MOUSE_BTN_SIDE,
+    PICO_WHEEL_UNITS_PER_DETENT,
+};
 use pico_protocol::messages::{
-    InputDeviceEvent, MOTION_ACTION_HOVER_MOVE, MOTION_ACTION_SCROLL, MotionEvent,
+    HMD_MOUSE_SCROLL_KEYCODE, InputDeviceEvent, InputDeviceType, MOTION_ACTION_HOVER_MOVE,
+    MOTION_ACTION_SCROLL, MotionEvent, Point2D,
 };
 use reis::{PendingRequestResult, eis, handshake::EisHandshaker};
 
@@ -28,8 +33,8 @@ fn desktop_input_wheel_detent_scaling_across_wayland_eis_uinput_and_motion_event
     assert!((normalize_motion_scroll_detents(60) - 60.0).abs() < 1e-6);
     assert!((normalize_motion_scroll_detents(-120) + 120.0).abs() < 1e-6);
 
-    // 3) InputDeviceEvent(keycode=101, ±100.0) -> DesktopInputInjector -> logical ±1.0 detents
-    //    (and uinput REL_WHEEL = dy.round() == ±1, NOT ±100).
+    // 3) InputDeviceEvent(keycode=101, ±20.0) -> DesktopInputInjector -> logical ±1.0 detents
+    //    (and uinput REL_WHEEL = dy.round() == ±1, NOT ±20).
     struct FloatScrollBackend {
         scrolls: Arc<Mutex<Vec<(f32, f32)>>>,
     }
@@ -63,8 +68,14 @@ fn desktop_input_wheel_detent_scaling_across_wayland_eis_uinput_and_motion_event
     let mut injector = DesktopInputInjector::with_backend(Box::new(FloatScrollBackend {
         scrolls: Arc::clone(&scroll_log),
     }));
-    injector.handle_input_device_event(&InputDeviceEvent::mouse_scroll(100.0, 100.0));
-    injector.handle_input_device_event(&InputDeviceEvent::mouse_scroll(-100.0, -100.0));
+    injector.handle_input_device_event(&InputDeviceEvent::mouse_scroll(
+        PICO_WHEEL_UNITS_PER_DETENT,
+        PICO_WHEEL_UNITS_PER_DETENT,
+    ));
+    injector.handle_input_device_event(&InputDeviceEvent::mouse_scroll(
+        -PICO_WHEEL_UNITS_PER_DETENT,
+        -PICO_WHEEL_UNITS_PER_DETENT,
+    ));
     injector.handle_motion_event(&MotionEvent {
         display_id: "DP-1".to_owned(),
         action: MOTION_ACTION_SCROLL,
@@ -108,7 +119,7 @@ fn desktop_input_wheel_detent_scaling_across_wayland_eis_uinput_and_motion_event
     assert!((scrolls[2].0).abs() < 0.01 && (scrolls[2].1 + 1.0).abs() < 0.01);
     assert!((scrolls[3].0 - 2.0).abs() < 0.01 && (scrolls[3].1).abs() < 0.01);
 
-    // 4) Wayland backend with +100.0 wire -> 1.0 detent -> axis ≈ ∓15.0, discrete == ∓1 (NOT 100).
+    // 4) Wayland backend with +20.0 wire -> 1.0 detent -> axis ≈ ∓15.0, discrete == ∓1 (NOT 20).
     let (wl_client, mut wl_server) = UnixStream::pair().unwrap();
     let wl_recorded = Arc::new(Mutex::new(RecordedWaylandInputOps::default()));
     let wl_rec_bg = Arc::clone(&wl_recorded);
@@ -188,17 +199,17 @@ fn desktop_input_wheel_detent_scaling_across_wayland_eis_uinput_and_motion_event
     });
     {
         let mut wl_backend = WaylandVirtualInputBackend::from_socket(wl_client).unwrap();
-        // Feed converted detents from +100.0 wire wheel up/right and -100.0 wire wheel down/left.
+        // Feed converted detents from +20.0 wire wheel up/right and -20.0 wire wheel down/left.
         wl_backend
             .pointer_scroll(
-                100.0 / PICO_WHEEL_UNITS_PER_DETENT,
-                100.0 / PICO_WHEEL_UNITS_PER_DETENT,
+                PICO_WHEEL_UNITS_PER_DETENT / PICO_WHEEL_UNITS_PER_DETENT,
+                PICO_WHEEL_UNITS_PER_DETENT / PICO_WHEEL_UNITS_PER_DETENT,
             )
             .unwrap();
         wl_backend
             .pointer_scroll(
-                -100.0 / PICO_WHEEL_UNITS_PER_DETENT,
-                -100.0 / PICO_WHEEL_UNITS_PER_DETENT,
+                -PICO_WHEEL_UNITS_PER_DETENT / PICO_WHEEL_UNITS_PER_DETENT,
+                -PICO_WHEEL_UNITS_PER_DETENT / PICO_WHEEL_UNITS_PER_DETENT,
             )
             .unwrap();
     }
@@ -237,7 +248,7 @@ fn desktop_input_wheel_detent_scaling_across_wayland_eis_uinput_and_motion_event
         wl_rec.axis_events
     );
 
-    // 5) EIS backend with +100.0 wire -> 1.0 detent -> scroll_discrete(+120, -120), NOT 12000.
+    // 5) EIS backend with +20.0 wire -> 1.0 detent -> scroll_discrete(+120, -120), NOT 2400.
     let (ei_client, ei_server) = UnixStream::pair().unwrap();
     ei_server.set_nonblocking(true).unwrap();
     let ei_scrolls = Arc::new(Mutex::new(Vec::<(i32, i32)>::new()));
@@ -317,8 +328,8 @@ fn desktop_input_wheel_detent_scaling_across_wayland_eis_uinput_and_motion_event
     {
         let mut ei = EiInputClient::from_stream(ei_client, "wheel-test").unwrap();
         ei.pointer_scroll(
-            100.0 / PICO_WHEEL_UNITS_PER_DETENT,
-            100.0 / PICO_WHEEL_UNITS_PER_DETENT,
+            PICO_WHEEL_UNITS_PER_DETENT / PICO_WHEEL_UNITS_PER_DETENT,
+            PICO_WHEEL_UNITS_PER_DETENT / PICO_WHEEL_UNITS_PER_DETENT,
         )
         .unwrap();
     }
@@ -499,4 +510,172 @@ fn desktop_input_motion_flood_never_drops_buttons_keys_or_release_all() {
     assert!(events.contains(&GatedEvent::Key(KEY_A, true)));
     assert!(events.contains(&GatedEvent::Key(KEY_A, false)));
     assert!(events.contains(&GatedEvent::ReleaseAll));
+}
+
+#[test]
+fn desktop_input_hmd_keycode0_wheel_touchpad_and_side_buttons() {
+    #[derive(Clone, Debug, PartialEq)]
+    enum Op {
+        Button(u32, bool),
+        Scroll(f32, f32),
+        Key(u16, bool),
+    }
+
+    struct RecordingBackend {
+        ops: Arc<Mutex<Vec<Op>>>,
+    }
+    impl DesktopInputBackend for RecordingBackend {
+        fn tier(&self) -> DesktopInputTier {
+            DesktopInputTier::Custom
+        }
+        fn update_displays(&mut self, _: &[DisplayTargetGeometry]) {}
+        fn motion_absolute(&mut self, _: &str, _: f32, _: f32) -> Result<(), String> {
+            Ok(())
+        }
+        fn motion_relative(&mut self, _: f32, _: f32) -> Result<(), String> {
+            Ok(())
+        }
+        fn pointer_button(&mut self, btn: u32, pressed: bool) -> Result<(), String> {
+            self.ops.lock().unwrap().push(Op::Button(btn, pressed));
+            Ok(())
+        }
+        fn pointer_scroll(&mut self, dx: f32, dy: f32) -> Result<(), String> {
+            self.ops.lock().unwrap().push(Op::Scroll(dx, dy));
+            Ok(())
+        }
+        fn key(&mut self, key: u16, pressed: bool) -> Result<(), String> {
+            self.ops.lock().unwrap().push(Op::Key(key, pressed));
+            Ok(())
+        }
+        fn release_all(&mut self) -> Result<(), String> {
+            Ok(())
+        }
+    }
+
+    let ops = Arc::new(Mutex::new(Vec::<Op>::new()));
+    let mut injector = DesktopInputInjector::with_backend(Box::new(RecordingBackend {
+        ops: Arc::clone(&ops),
+    }));
+
+    // 1) HMD -> PC mouse wheel (keycode = 0, relative.z = 0.0):
+    //    val = +1.0 -> ceil(((1*10 + 29) / 13) * 30) / 120 = 90/120 = 0.75 detents.
+    //    Horizontal sign is negated per official desktop receiver (hscroll = +1.0 -> dx = -0.75).
+    injector.handle_input_device_event(&InputDeviceEvent::hmd_mouse_scroll(0.5, 0.5, 1.0, 1.0));
+    injector.handle_input_device_event(&InputDeviceEvent::hmd_mouse_scroll(0.5, 0.5, -2.0, -2.0));
+
+    // 2) HMD -> PC touchpad scroll (keycode = 0, relative.z = 1.0):
+    //    dx = -abs.x / 120.0, dy = abs.y / 120.0.
+    injector.handle_input_device_event(&InputDeviceEvent::hmd_touchpad_scroll(
+        0.5, 0.5, 60.0, -120.0,
+    ));
+
+    // 3) Guards: keycode=0 with down=true, absolute=None, or zero/non-finite axes must NOT scroll.
+    injector.handle_input_device_event(&InputDeviceEvent {
+        device_type: InputDeviceType::Mouse.as_i32(),
+        keycode: HMD_MOUSE_SCROLL_KEYCODE,
+        down: true,
+        relative: Some(Point2D {
+            x: 0.5,
+            y: 0.5,
+            z: 0.0,
+        }),
+        absolute: Some(Point2D {
+            x: 0.0,
+            y: 1.0,
+            z: 0.0,
+        }),
+    });
+    injector.handle_input_device_event(&InputDeviceEvent::mouse_button(
+        HMD_MOUSE_SCROLL_KEYCODE,
+        false,
+    ));
+    injector.handle_input_device_event(&InputDeviceEvent::hmd_mouse_scroll(
+        0.5,
+        0.5,
+        f32::NAN,
+        0.0,
+    ));
+
+    // 4) HMD -> PC mouse side buttons (8 -> BTN_SIDE, 16 -> BTN_EXTRA) & Android/Windows Back/Forward keys.
+    injector.handle_input_device_event(&InputDeviceEvent::mouse_button(MOUSE_BTN_SIDE, true));
+    injector.handle_input_device_event(&InputDeviceEvent::mouse_button(MOUSE_BTN_SIDE, false));
+    injector.handle_input_device_event(&InputDeviceEvent::mouse_button(MOUSE_BTN_EXTRA, true));
+    injector.handle_input_device_event(&InputDeviceEvent::mouse_button(MOUSE_BTN_EXTRA, false));
+    injector.handle_input_device_event(&InputDeviceEvent::keyboard_event(
+        InputDeviceType::KeyboardAndroid,
+        4,
+        true,
+    ));
+    injector.handle_input_device_event(&InputDeviceEvent::keyboard_event(
+        InputDeviceType::KeyboardAndroid,
+        125,
+        true,
+    ));
+    injector.handle_input_device_event(&InputDeviceEvent::keyboard_event(
+        InputDeviceType::KeyboardWindows,
+        0xA6,
+        false,
+    ));
+    injector.handle_input_device_event(&InputDeviceEvent::keyboard_event(
+        InputDeviceType::KeyboardWindows,
+        0xA7,
+        false,
+    ));
+
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while ops.lock().unwrap().len() < 11 && Instant::now() < deadline {
+        thread::sleep(Duration::from_millis(5));
+    }
+    injector.shutdown();
+
+    let got = ops.lock().unwrap().clone();
+    assert_eq!(got.len(), 11, "unexpected ops: {got:?}");
+    match got[0] {
+        Op::Scroll(dx, dy) => {
+            assert!((dx + 0.75).abs() < 1e-4, "expected dx=-0.75, got {dx}");
+            assert!((dy - 0.75).abs() < 1e-4, "expected dy=+0.75, got {dy}");
+        }
+        ref other => panic!("expected mouse wheel Scroll, got {other:?}"),
+    }
+    match got[1] {
+        Op::Scroll(dx, dy) => {
+            let expected = 114.0 / 120.0;
+            assert!(
+                (dx - expected).abs() < 1e-4,
+                "expected dx=+{expected}, got {dx}"
+            );
+            assert!(
+                (dy + expected).abs() < 1e-4,
+                "expected dy=-{expected}, got {dy}"
+            );
+        }
+        ref other => panic!("expected mouse wheel Scroll(2.0), got {other:?}"),
+    }
+    match got[2] {
+        Op::Scroll(dx, dy) => {
+            assert!(
+                (dx + 0.5).abs() < 1e-4,
+                "expected touchpad dx=-0.5, got {dx}"
+            );
+            assert!(
+                (dy + 1.0).abs() < 1e-4,
+                "expected touchpad dy=-1.0, got {dy}"
+            );
+        }
+        ref other => panic!("expected touchpad Scroll, got {other:?}"),
+    }
+    assert_eq!(got[3], Op::Button(BTN_SIDE, true));
+    assert_eq!(got[4], Op::Button(BTN_SIDE, false));
+    assert_eq!(got[5], Op::Button(BTN_EXTRA, true));
+    assert_eq!(got[6], Op::Button(BTN_EXTRA, false));
+    assert_eq!(got[7], Op::Key(KEY_BACK, true));
+    assert_eq!(got[8], Op::Key(KEY_FORWARD, true));
+    assert_eq!(got[9], Op::Key(KEY_BACK, false));
+    assert_eq!(got[10], Op::Key(KEY_FORWARD, false));
+
+    let keymap = standard_us_evdev_xkb_keymap();
+    assert!(keymap.contains("<I166> = 166;"));
+    assert!(keymap.contains("<I167> = 167;"));
+    assert!(keymap.contains("XF86Back"));
+    assert!(keymap.contains("XF86Forward"));
 }
