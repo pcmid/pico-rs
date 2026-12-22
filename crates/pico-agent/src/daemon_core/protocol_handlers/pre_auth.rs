@@ -1,20 +1,23 @@
 use std::sync::Arc;
 
+use pico_ipc::control::ActiveStreamingMode;
 use pico_ipc::time::MonotonicNs;
 use pico_protocol::ch1::{AuthCh1Event, Ch1EventEnvelope, PreAuthCh1Event};
 use pico_protocol::config::{VerificationMode, encode_full_wire_config_for_mode};
 use pico_protocol::device::friendly_headset_name;
 use pico_protocol::messages::{
     ApplyConnectPermissionResponse, ConnectToExternalDeviceResponse, ConnectionType,
-    DisconnectFromPeerDeviceResponse, PicoConnectState, RESULT_CODE_INVALID_PEER_CONNECT_STATE,
-    RpcResult, UpdateDeviceStateEvent, UpdateSteamVrStateEvent,
+    DEFAULT_SESSION_NAME, DisconnectFromPeerDeviceResponse, PicoConnectState,
+    RESULT_CODE_INVALID_PEER_CONNECT_STATE, RpcResult, SessionActionType, SessionParam,
+    SetStreamingSessionParamRequest, SteamVrState, StreamingDebugOptionsEvent,
+    UpdateDeviceStateEvent, UpdateSteamVrStateEvent,
 };
 
 use crate::connection_slot::{
     AuthorizedSession, ConnId, ConnectionSlot, PendingConfirmCtx, VerifiedPermission,
     VirtualDisplayCleanup, build_accept_connect_envelopes,
 };
-use crate::daemon_core::session_state::SessionVirtualDisplayTeardown;
+use crate::daemon_core::session_state::{SessionVirtualDisplayTeardown, generate_short_wire_id};
 use crate::daemon_core::{DaemonCore, WirelessConfirmTimeoutEvent};
 use crate::protocol_session::{build_host_app_info_with_gpu, build_host_device_info};
 
@@ -399,6 +402,9 @@ impl DaemonCore {
                 }
             }
             PreAuthCh1Event::DisconnectRequest(req) => {
+                let prev_vr_state = self
+                    .authorized_session()
+                    .map(|s| (s.wireless.active_mode, s.wireless.steamvr_state));
                 let (hmd_info, next_slot) = match &self.connection {
                     ConnectionSlot::Authorized {
                         conn_id, session, ..
@@ -412,6 +418,13 @@ impl DaemonCore {
                     ),
                     _ => (req.hmd_device_info, None),
                 };
+                tracing::info!(
+                    target: super::LOG_TARGET,
+                    conn_id = conn_id.0,
+                    ?prev_vr_state,
+                    reason = ?req.reason,
+                    "received DisconnectFromPeerDeviceRequest from headset; returning to Ch1Idle"
+                );
                 if let Some(next_slot) = next_slot {
                     self.replace_connection(next_slot);
                 } else {
@@ -432,6 +445,14 @@ impl DaemonCore {
                     }),
                 ));
                 self.send_ch1_envelope(&resp);
+            }
+            PreAuthCh1Event::DisconnectResponse(resp) => {
+                tracing::debug!(
+                    target: super::LOG_TARGET,
+                    conn_id = conn_id.0,
+                    result = ?resp.result,
+                    "received DisconnectFromPeerDeviceResponse from headset"
+                );
             }
             _ => {}
         }
@@ -559,11 +580,59 @@ impl DaemonCore {
                 "active disconnect is not allowed in the current connection state".to_owned(),
             );
         }
-        let (vdisps, is_dp_vr) = match &self.connection {
+        let (vdisps, is_dp_vr, vr_teardown_envelopes, prev_mode, prev_steamvr) = match &self
+            .connection
+        {
             ConnectionSlot::Authorized { session, .. } => {
-                (session.virtual_displays.clone(), session.is_dp_vr)
+                let mode = session.wireless.active_mode;
+                let steamvr_state = session.wireless.steamvr_state;
+                let mut vr_prefix = Vec::new();
+                if mode == ActiveStreamingMode::VrStereo {
+                    let pc_uptime_ms = MonotonicNs::now_non_negative_us() / 1_000;
+                    let transition_req = SetStreamingSessionParamRequest {
+                        request_id: generate_short_wire_id(),
+                        action_type: SessionActionType::Transition.as_i32(),
+                        session_param: Some(SessionParam {
+                            session_id: session.wireless.session_id.clone(),
+                            session_name: DEFAULT_SESSION_NAME.to_owned(),
+                            audio_tracks: session.wireless.base_audio_tracks(),
+                            video_tracks: Vec::new(),
+                            control_track: Some(session.wireless.base_control_track()),
+                            udp_probe: None,
+                        }),
+                        config_json: String::new(),
+                        audio_config_json: String::new(),
+                    };
+                    vr_prefix.push(Ch1EventEnvelope::Auth(
+                        AuthCh1Event::SetStreamingSessionParamRequest(Box::new(transition_req)),
+                    ));
+                    vr_prefix.push(Ch1EventEnvelope::Auth(AuthCh1Event::UpdateSteamVrState(
+                        UpdateSteamVrStateEvent {
+                            steamvr_state: SteamVrState::Standby.as_i32(),
+                        },
+                    )));
+                    vr_prefix.push(Ch1EventEnvelope::Auth(AuthCh1Event::StreamingDebugOptions(
+                        StreamingDebugOptionsEvent {
+                            mode: 2,
+                            pc_uptime_ms,
+                        },
+                    )));
+                } else if matches!(steamvr_state, SteamVrState::Ready | SteamVrState::Streaming) {
+                    vr_prefix.push(Ch1EventEnvelope::Auth(AuthCh1Event::UpdateSteamVrState(
+                        UpdateSteamVrStateEvent {
+                            steamvr_state: SteamVrState::Standby.as_i32(),
+                        },
+                    )));
+                }
+                (
+                    session.virtual_displays.clone(),
+                    session.is_dp_vr,
+                    vr_prefix,
+                    Some(mode),
+                    Some(steamvr_state),
+                )
             }
-            _ => (Vec::new(), false),
+            _ => (Vec::new(), false, Vec::new(), None, None),
         };
         let full_cfg = encode_full_wire_config_for_mode(
             &self.config_store.streaming,
@@ -574,14 +643,27 @@ impl DaemonCore {
         .unwrap_or_default();
         let host_info = Some(build_host_device_info(&self.service_id));
 
-        if let Some((envelopes, next_slot)) = self
+        if let Some((disconnect_envelopes, next_slot)) = self
             .connection
             .prepare_user_disconnect_envelopes(&full_cfg, host_info)
         {
-            for env in &envelopes {
+            let mut outbound = vr_teardown_envelopes;
+            outbound.extend(disconnect_envelopes);
+            let event_names: Vec<&'static str> =
+                outbound.iter().map(Ch1EventEnvelope::event_name).collect();
+            tracing::info!(
+                target: super::LOG_TARGET,
+                ?prev_mode,
+                ?prev_steamvr,
+                events = ?event_names,
+                "user initiated disconnect; stopping session media and sending teardown/disconnect frames"
+            );
+            // 先切回 Ch1Idle 立即撤销 MediaSessionGate 并停止 VR/桌面工作线程与在途排空线程，
+            // 保留 Ch1 控制通道后再按序下发拆轨/断开/Idle 状态同步帧，避免尾帧抢序或头显残留旧会话。
+            self.replace_connection(next_slot);
+            for env in &outbound {
                 self.send_ch1_envelope(env);
             }
-            self.replace_connection(next_slot);
         }
         Ok(())
     }

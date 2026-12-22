@@ -11,8 +11,8 @@ use pico_protocol::messages::{
 use super::super::session_state::NegotiatedDesktopTrack;
 use super::super::*;
 use super::harness::{
-    PchTestHarness, RecordedTestDesktopOp, drain_outbound_ch1_envelopes, pump_capture_events,
-    setup_authorized_core_for_pch_test, wait_mock_capture_cond,
+    DAEMON_CORE_GPU_LOCK, PchTestHarness, RecordedTestDesktopOp, drain_outbound_ch1_envelopes,
+    pump_capture_events, setup_authorized_core_for_pch_test, wait_mock_capture_cond,
 };
 use crate::connection_slot::ConnectionSlot;
 
@@ -237,6 +237,7 @@ async fn pch_exit_notifies_headset_when_last_desktop_stream_stops_or_closes() {
 
 #[tokio::test(flavor = "current_thread")]
 async fn pch_exit_notifies_headset_on_policy_disable_and_vr_stereo_for_active_and_handshaking() {
+    let _gpu_guard = DAEMON_CORE_GPU_LOCK.lock().await;
     let PchTestHarness {
         mut core,
         mut out_rx,
@@ -339,6 +340,12 @@ async fn pch_exit_notifies_headset_on_policy_disable_and_vr_stereo_for_active_an
     assert!(cap_log.lock().unwrap().active);
     let _ = drain_outbound_ch1_envelopes(&mut out_rx);
 
+    core.handle_auth_ch1(AuthCh1Event::LaunchSteamVrRequest(
+        pico_protocol::messages::LaunchSteamVrRequest {
+            request_id: "vr_launch_1".to_owned(),
+        },
+    ));
+    let _ = drain_outbound_ch1_envelopes(&mut out_rx);
     core.handle_auth_ch1(AuthCh1Event::StartSteamVrStreamingRequest(
         pico_protocol::messages::StartSteamVrStreamingRequest {
             request_id: "vr_1".to_owned(),
@@ -376,6 +383,12 @@ async fn pch_exit_notifies_headset_on_policy_disable_and_vr_stereo_for_active_an
         session.pch.host_input_capture_active = false;
     }
 
+    core.handle_auth_ch1(AuthCh1Event::LaunchSteamVrRequest(
+        pico_protocol::messages::LaunchSteamVrRequest {
+            request_id: "vr_launch_2".to_owned(),
+        },
+    ));
+    let _ = drain_outbound_ch1_envelopes(&mut out_rx);
     core.handle_auth_ch1(AuthCh1Event::StartSteamVrStreamingRequest(
         pico_protocol::messages::StartSteamVrStreamingRequest {
             request_id: "vr_2".to_owned(),
@@ -411,6 +424,7 @@ async fn pch_exit_notifies_headset_on_policy_disable_and_vr_stereo_for_active_an
 
 #[tokio::test(flavor = "current_thread")]
 async fn edge_push_armed_only_during_desktop_streaming_state_a_and_disarmed_in_vr_or_idle() {
+    let _gpu_guard = DAEMON_CORE_GPU_LOCK.lock().await;
     let PchTestHarness {
         mut core,
         mut out_rx,
@@ -435,6 +449,12 @@ async fn edge_push_armed_only_during_desktop_streaming_state_a_and_disarmed_in_v
         "Desktop streaming in State A must arm passive outer-edge push"
     );
 
+    core.handle_auth_ch1(AuthCh1Event::LaunchSteamVrRequest(
+        pico_protocol::messages::LaunchSteamVrRequest {
+            request_id: "vr_launch_enter_1".to_owned(),
+        },
+    ));
+    let _ = drain_outbound_ch1_envelopes(&mut out_rx);
     core.handle_auth_ch1(AuthCh1Event::StartSteamVrStreamingRequest(
         pico_protocol::messages::StartSteamVrStreamingRequest {
             request_id: "vr_enter_1".to_owned(),

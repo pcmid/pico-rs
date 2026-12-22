@@ -557,6 +557,7 @@ impl DaemonCore {
                 && session.wireless.active_mode != ActiveStreamingMode::VrStereo
             {
                 session.wireless.steamvr_state = SteamVrState::Standby;
+                session.wireless.hmd_launched_vr = false;
             }
             self.notify_authorized_game_env_and_steamvr_state();
         }

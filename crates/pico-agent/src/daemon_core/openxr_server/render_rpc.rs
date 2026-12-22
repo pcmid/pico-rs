@@ -92,6 +92,9 @@ impl DaemonCore {
             RenderRequestEnvelope::CreateSession(req) => {
                 drop(received_fds);
                 let had_pending_grace = self.pending_openxr_session_exit_deadline.take().is_some();
+                if let Some(session) = self.authorized_session_mut() {
+                    session.wireless.hmd_launched_vr = false;
+                }
                 let prev_count = self.openxr_registry.active_session_count();
                 let logical_cid = self.openxr_registry.resolve_logical_client_id(client_id);
                 let session_id = self
@@ -142,7 +145,10 @@ impl DaemonCore {
                 if prev_count > 0 && self.openxr_registry.active_session_count() == 0 {
                     let hold_for_vr_recreate = self.authorized_session().is_some_and(|s| {
                         s.wireless.active_mode == ActiveStreamingMode::VrStereo
-                            || s.wireless.steamvr_state == SteamVrState::Ready
+                            || matches!(
+                                s.wireless.steamvr_state,
+                                SteamVrState::Ready | SteamVrState::Streaming
+                            )
                     });
                     if hold_for_vr_recreate && self.openxr_registry.has_connected_clients() {
                         tracing::info!(

@@ -22,9 +22,9 @@ use pico_ipc::runtime_dir::ENV_RUNTIME_DIR;
 use pico_protocol::ch1::{AuthCh1Event, Ch1EventEnvelope};
 use pico_protocol::media::{VideoFrameHeader, split_video_frame_payload};
 use pico_protocol::messages::{
-    ConnectionType, ControlTrack, DEFAULT_SESSION_NAME, SessionActionType, SessionParam,
-    SetStreamingSessionParamResponse, StartSteamVrStreamingRequest, TrackDirection, TransportParam,
-    VR_EYE_TRACK_LEFT, VR_EYE_TRACK_RIGHT, VideoTrack,
+    ConnectionType, ControlTrack, DEFAULT_SESSION_NAME, LaunchSteamVrRequest, SessionActionType,
+    SessionParam, SetStreamingSessionParamResponse, StartSteamVrStreamingRequest, TrackDirection,
+    TransportParam, VR_EYE_TRACK_LEFT, VR_EYE_TRACK_RIGHT, VideoTrack,
 };
 use pico_protocol::tracking::{
     BinocularGazeData, DevicePoseEvent, EYE_COMBINED_TRACKED, EYE_STATUS_FULL_TRACKED,
@@ -352,6 +352,12 @@ async fn m2b_et_aadt_gpu_aspect_roundtrip_and_hello_xr_vulkan2_stereo_60b_header
     let agent = start_agent_runtime(cfg).await.unwrap();
     let mut hmd = MockHeadsetTcp::connect_and_authorize(agent.main_tcp_addr).await;
 
+    hmd.send_ch1(&Ch1EventEnvelope::Auth(AuthCh1Event::LaunchSteamVrRequest(
+        LaunchSteamVrRequest {
+            request_id: "hello-xr-vr-launch-1".to_owned(),
+        },
+    )))
+    .await;
     hmd.send_ch1(&Ch1EventEnvelope::Auth(
         AuthCh1Event::StartSteamVrStreamingRequest(StartSteamVrStreamingRequest {
             request_id: "hello-xr-vr-1".to_owned(),

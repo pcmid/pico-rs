@@ -5,10 +5,10 @@ use pico_ipc::control::ControlCommand;
 use pico_protocol::ch1::{AuthCh1Event, Ch1EventEnvelope, PreAuthCh1Event};
 use pico_protocol::input::evdev::BTN_LEFT;
 use pico_protocol::messages::{
-    DisplayResolution, DisplayStreamingParam, InputDeviceEvent, MOTION_ACTION_HOVER_ENTER,
-    MOTION_ACTION_HOVER_EXIT, MOTION_ACTION_HOVER_MOVE, MOTION_ACTION_MOVE, MotionEvent,
-    PchActiveEvent, PchRequestEvent, StartDisplayStreamingRequest, StartSteamVrStreamingRequest,
-    StopDisplayStreamingRequest, XrShellInputButtonEvent,
+    DisplayResolution, DisplayStreamingParam, InputDeviceEvent, LaunchSteamVrRequest,
+    MOTION_ACTION_HOVER_ENTER, MOTION_ACTION_HOVER_EXIT, MOTION_ACTION_HOVER_MOVE,
+    MOTION_ACTION_MOVE, MotionEvent, PchActiveEvent, PchRequestEvent, StartDisplayStreamingRequest,
+    StartSteamVrStreamingRequest, StopDisplayStreamingRequest, XrShellInputButtonEvent,
 };
 
 use super::daemon_harness::*;
@@ -550,6 +550,12 @@ async fn daemon_core_three_native_entries_live_paint_cursors_and_unified_3d_refl
     );
     assert!(core.is_pch_control_engaged());
     assert!(!core.effective_desktop_paint_cursors());
+    peer.send_auth(
+        &mut core,
+        AuthCh1Event::LaunchSteamVrRequest(LaunchSteamVrRequest {
+            request_id: "vr_launch".to_owned(),
+        }),
+    );
     peer.send_auth(
         &mut core,
         AuthCh1Event::StartSteamVrStreamingRequest(StartSteamVrStreamingRequest {

@@ -8,7 +8,8 @@ use pico_protocol::messages::{
     MotionEvent, MouseCursorStyleEvent, RpcResult, SessionActionType, SessionParam,
     SetStreamingSessionParamRequest, SetStreamingSessionParamResponse,
     StartDisplayStreamingRequest, StartSteamVrStreamingRequest, StartSteamVrStreamingResponse,
-    SteamVrState, StopDisplayStreamingRequest, StopDisplayStreamingResponse, StreamFramingParam,
+    SteamVrState, StopDisplayStreamingRequest, StopDisplayStreamingResponse,
+    StopSteamVrStreamingRequest, StopSteamVrStreamingResponse, StreamFramingParam,
     StreamingDebugOptionsEvent, TrackDirection, TransportParam, UdpProbeParam,
     UpdateDesktopStreamingStatisticsEvent, UpdateSteamVrAppEvent, UpdateSteamVrStateEvent,
     VR_EYE_TRACK_LEFT, VR_EYE_TRACK_RIGHT, VideoCodecKind, VideoCodecParam, VideoTrack,
@@ -362,6 +363,13 @@ fn set_streaming_session_param_three_forms_and_ch1_tag_traps() {
             request_id: "v1".to_owned(),
             result: Some(RpcResult::success()),
         }),
+        AuthCh1Event::StopSteamVrStreamingRequest(StopSteamVrStreamingRequest {
+            request_id: "12345678".to_owned(),
+        }),
+        AuthCh1Event::StopSteamVrStreamingResponse(StopSteamVrStreamingResponse {
+            request_id: "12345678".to_owned(),
+            result: Some(RpcResult::success()),
+        }),
         AuthCh1Event::UpdateSteamVrState(UpdateSteamVrStateEvent {
             steamvr_state: SteamVrState::Streaming.as_i32(),
         }),
@@ -387,4 +395,14 @@ fn set_streaming_session_param_three_forms_and_ch1_tag_traps() {
         let raw = encode_ch1_event(&env);
         assert_eq!(decode_ch1_event(&raw).unwrap(), env);
     }
+
+    // 实机抓包/日志校验：头显退出 VR 发的 8 字符 request_id StopSteamVRStreamingRequest 外层 EventMessage 精确 42 字节
+    let stop_vr_env = Ch1EventEnvelope::Auth(AuthCh1Event::StopSteamVrStreamingRequest(
+        StopSteamVrStreamingRequest {
+            request_id: "sQwcu2qR".to_owned(),
+        },
+    ));
+    let stop_vr_raw = encode_ch1_event(&stop_vr_env);
+    assert_eq!(stop_vr_raw.len(), 42);
+    assert_eq!(decode_ch1_event(&stop_vr_raw).unwrap(), stop_vr_env);
 }

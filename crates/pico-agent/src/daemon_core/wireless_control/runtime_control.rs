@@ -214,6 +214,7 @@ impl DaemonCore {
             session.wireless.hmd_vr_right_channel = None;
             session.wireless.active_mode = ActiveStreamingMode::Idle;
             session.wireless.steamvr_state = SteamVrState::Standby;
+            session.wireless.hmd_launched_vr = false;
             session.wireless.last_qos_rx_kbps = 0;
             session.wireless.last_hmd_desktop_fps = 0;
             session.wireless.abr_last_dropped_frames = 0;

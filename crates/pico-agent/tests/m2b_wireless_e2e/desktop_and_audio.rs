@@ -16,9 +16,10 @@ use pico_protocol::media::{
 };
 use pico_protocol::messages::{
     ChangeConfigEvent, ConnectionType, ControlTrack, DEFAULT_SESSION_NAME, DisplayResolution,
-    DisplayStreamingParam, SessionActionType, SessionParam, SetDisplayResolutionRequest,
-    SetStreamingSessionParamResponse, StartDisplayStreamingRequest, StartSteamVrStreamingRequest,
-    StopDisplayStreamingRequest, TrackDirection, TransportParam, VideoTrack,
+    DisplayStreamingParam, LaunchSteamVrRequest, SessionActionType, SessionParam,
+    SetDisplayResolutionRequest, SetStreamingSessionParamResponse, StartDisplayStreamingRequest,
+    StartSteamVrStreamingRequest, StopDisplayStreamingRequest, TrackDirection, TransportParam,
+    VideoTrack,
 };
 use tokio::sync::oneshot;
 
@@ -454,6 +455,12 @@ async fn m2b_p0_headset_mic_inbound_never_plays_on_host_speaker_in_desktop_and_v
     assert_eq!(virtual_mic_pushes.load(Ordering::Acquire), 2);
 
     // 2) 阶段 2 VR 双目起流：核验 AudioTrack[1] 在 Pc / Both 与 mic = true / false 下均仅路由至虚拟麦克风
+    hmd.send_ch1(&Ch1EventEnvelope::Auth(AuthCh1Event::LaunchSteamVrRequest(
+        LaunchSteamVrRequest {
+            request_id: "p0-vr-launch-1".to_owned(),
+        },
+    )))
+    .await;
     hmd.send_ch1(&Ch1EventEnvelope::Auth(
         AuthCh1Event::StartSteamVrStreamingRequest(StartSteamVrStreamingRequest {
             request_id: "p0-vr-1".to_owned(),

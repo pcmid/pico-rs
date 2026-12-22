@@ -75,6 +75,9 @@ pub(crate) struct SessionWirelessState {
     pub(crate) pc_vr_right_feedback_channel: u8,
     pub(crate) steamvr_state: SteamVrState,
     pub(crate) active_mode: ActiveStreamingMode,
+    /// 头显侧通过 `LaunchSteamVRRequest` 显式主动进入 VR 模式（尚未被 OpenXR 会话接管）的标记；
+    /// 一旦任意 OpenXR 会话建立、或退出 VR / 收到 `StopSteamVRStreamingRequest`，立即清零交回 OpenXR 生命周期托管。
+    pub(crate) hmd_launched_vr: bool,
     pub(crate) desktop_tracks: Vec<NegotiatedDesktopTrack>,
     pub(crate) desktop_codec: VideoCodecProfile,
     pub(crate) hmd_audio_downlink_channel: Option<u8>,
@@ -119,6 +122,7 @@ impl SessionWirelessState {
             pc_vr_right_feedback_channel: 6,
             steamvr_state: SteamVrState::Standby,
             active_mode: ActiveStreamingMode::Idle,
+            hmd_launched_vr: false,
             desktop_tracks: Vec::new(),
             desktop_codec: VideoCodecProfile::Hevc8Bit,
             hmd_audio_downlink_channel: None,

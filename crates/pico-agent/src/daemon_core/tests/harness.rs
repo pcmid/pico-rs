@@ -12,6 +12,8 @@ use crate::desktop_input::{DesktopInputInjector, DisplayTargetGeometry};
 use crate::host_input_capture::{HostInputCapture, HostInputCaptureEvent};
 use crate::protocol_session::{ActiveTransportHandle, MockOutboundReceiver};
 
+pub(super) static DAEMON_CORE_GPU_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
 pub(super) fn make_test_physical_display(id: &str, main_display: bool) -> PhysicalDisplayInfo {
     PhysicalDisplayInfo {
         display_id: id.to_owned(),
@@ -202,6 +204,22 @@ pub(super) fn drain_outbound_ch1_envelopes(rx: &mut MockOutboundReceiver) -> Vec
         }
     }
     out
+}
+
+pub(super) async fn wait_outbound_ch1_envelopes_matching(
+    rx: &mut MockOutboundReceiver,
+    timeout: Duration,
+    mut ready: impl FnMut(&[Ch1EventEnvelope]) -> bool,
+) -> Vec<Ch1EventEnvelope> {
+    let mut out = Vec::new();
+    let deadline = Instant::now() + timeout;
+    loop {
+        out.extend(drain_outbound_ch1_envelopes(rx));
+        if ready(&out) || Instant::now() >= deadline {
+            return out;
+        }
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
 }
 
 pub(super) async fn pump_capture_events(

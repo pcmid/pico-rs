@@ -149,13 +149,22 @@ impl DisconnectWireAction {
             Self::DisconnectAuthorizedSession => {
                 let req = Ch1EventEnvelope::PreAuth(PreAuthCh1Event::DisconnectRequest(Box::new(
                     pico_protocol::messages::DisconnectFromPeerDeviceRequest {
+                        hmd_device_info: hmd_device_info.clone(),
+                        external_device_info: external_device_info.clone(),
+                        connection_type: ConnectionType::Tcp.as_i32(),
+                        reason: Some(RpcResult::new(1, "PC app stop connecting")),
+                    },
+                )));
+                let state_ev = Ch1EventEnvelope::PreAuth(PreAuthCh1Event::UpdateDeviceState(
+                    Box::new(UpdateDeviceStateEvent {
                         hmd_device_info,
                         external_device_info,
                         connection_type: ConnectionType::Tcp.as_i32(),
-                        reason: Some(RpcResult::new(0, "Disconnect")),
-                    },
-                )));
-                vec![req]
+                        state_type: PicoConnectState::Idle.as_i32(),
+                        config_json_string: full_wire_config_json.to_owned(),
+                    }),
+                ));
+                vec![req, state_ev]
             }
         }
     }

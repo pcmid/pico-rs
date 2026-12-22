@@ -18,9 +18,9 @@ use pico_protocol::media::{
     PUPB_REQUEST_MTU_LEN, PUPB_REQUEST_SMALL_LEN, UdpProbeRequest, UdpProbeResponse,
 };
 use pico_protocol::messages::{
-    ConnectionType, ControlTrack, DEFAULT_SESSION_NAME, SessionActionType, SessionParam,
-    SetStreamingSessionParamResponse, StartSteamVrStreamingRequest, TrackDirection, TransportParam,
-    UdpProbeParam,
+    ConnectionType, ControlTrack, DEFAULT_SESSION_NAME, LaunchSteamVrRequest, SessionActionType,
+    SessionParam, SetStreamingSessionParamResponse, StartSteamVrStreamingRequest, TrackDirection,
+    TransportParam, UdpProbeParam,
 };
 use pico_protocol::tracking::{
     BinocularGazeData, DevicePoseEvent, EYE_COMBINED_TRACKED, EYE_STATUS_FULL_TRACKED, EyeFov,
@@ -64,6 +64,12 @@ async fn m2b_pupb_udp_probe_and_90hz_tracking_to_picotrk2_openxr_and_gui_e2e() {
 
     // 2) 连接模拟头显并进入 VR 会话以激活 "PUPB" UDP 探针（含 64B 与 1200B MTU 探针）和 Ch 0x04 追踪通道
     let mut hmd = MockHeadsetTcp::connect_and_authorize(agent.main_tcp_addr).await;
+    hmd.send_ch1(&Ch1EventEnvelope::Auth(AuthCh1Event::LaunchSteamVrRequest(
+        LaunchSteamVrRequest {
+            request_id: "trk-vr-launch-1".to_owned(),
+        },
+    )))
+    .await;
     hmd.send_ch1(&Ch1EventEnvelope::Auth(
         AuthCh1Event::StartSteamVrStreamingRequest(StartSteamVrStreamingRequest {
             request_id: "trk-vr-1".to_owned(),

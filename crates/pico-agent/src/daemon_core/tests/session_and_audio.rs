@@ -11,8 +11,8 @@ use tokio::net::{TcpListener, TcpStream};
 
 use super::super::*;
 use super::harness::{
-    PchTestHarness, SharedTestAudioBackend, drain_outbound_ch1_envelopes,
-    setup_authorized_core_for_pch_test,
+    DAEMON_CORE_GPU_LOCK, PchTestHarness, SharedTestAudioBackend, drain_outbound_ch1_envelopes,
+    setup_authorized_core_for_pch_test, wait_outbound_ch1_envelopes_matching,
 };
 use crate::connection_slot::{AuthorizedSession, ConnectionSlot};
 use crate::protocol_session::{TransportInboundEvent, attach_tcp_stream};
@@ -251,6 +251,7 @@ async fn direct_downlink_audio_streams_to_media_outbound_without_daemon_core_wak
 
 #[tokio::test(flavor = "current_thread")]
 async fn stage2_inbound_channels_stay_registered_until_matching_session_param_response() {
+    let _gpu_guard = DAEMON_CORE_GPU_LOCK.lock().await;
     // L7：发出 SetStreamingSessionParamRequest(Transition/切流) 后、收到匹配 Response 之前，
     // 旧入站音频/控制通道必须留在 channel_table 放行（零 DropUnregistered），收到 Response 后再解绑旧通道。
     let PchTestHarness {
@@ -261,6 +262,12 @@ async fn stage2_inbound_channels_stay_registered_until_matching_session_param_re
     let _ = drain_outbound_ch1_envelopes(&mut out_rx);
 
     // 1) 启动 VR 串流并完成协商（绑定音频/控制/反馈入站通道）
+    core.handle_auth_ch1(AuthCh1Event::LaunchSteamVrRequest(
+        pico_protocol::messages::LaunchSteamVrRequest {
+            request_id: "l7_vr_launch".to_owned(),
+        },
+    ));
+    let _ = drain_outbound_ch1_envelopes(&mut out_rx);
     core.handle_auth_ch1(AuthCh1Event::StartSteamVrStreamingRequest(
         pico_protocol::messages::StartSteamVrStreamingRequest {
             request_id: "l7_vr_start".to_owned(),
@@ -316,7 +323,17 @@ async fn stage2_inbound_channels_stay_registered_until_matching_session_param_re
 
     // 2) 发起退出 VR（发出 Transition Request，头显尚未回复 Response）
     core.exit_vr_streaming_to_desktop().unwrap();
-    let tr_req = drain_outbound_ch1_envelopes(&mut out_rx)
+    let tr_req =
+        wait_outbound_ch1_envelopes_matching(&mut out_rx, Duration::from_secs(2), |envs| {
+            envs.iter().any(|e| {
+                matches!(
+                    e,
+                    Ch1EventEnvelope::Auth(AuthCh1Event::SetStreamingSessionParamRequest(r))
+                        if r.action_type == SessionActionType::Transition.as_i32()
+                )
+            })
+        })
+        .await
         .into_iter()
         .find_map(|e| match e {
             Ch1EventEnvelope::Auth(AuthCh1Event::SetStreamingSessionParamRequest(r))

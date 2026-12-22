@@ -362,6 +362,9 @@ impl DaemonCore {
             AuthCh1Event::StartSteamVrStreamingRequest(req) => {
                 self.handle_start_steamvr_streaming_request(req.request_id.clone());
             }
+            AuthCh1Event::StopSteamVrStreamingRequest(req) => {
+                self.handle_stop_steamvr_streaming_request(req.request_id.clone());
+            }
             _ => {
                 let (outcome, session_gen, has_active_video_stream) = {
                     let Some(session) = self.authorized_session_mut() else {

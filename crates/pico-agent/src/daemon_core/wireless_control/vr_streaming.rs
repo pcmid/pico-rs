@@ -12,9 +12,10 @@ use pico_protocol::messages::{
     ConnectionType, DEFAULT_SESSION_NAME, DEFAULT_STREAM_FRAMING_MODE, LaunchSteamVrResponse,
     RESULT_CODE_INVALID_STREAMING_CONTENT_PARAM, RpcResult, SessionActionType, SessionParam,
     SetStreamingSessionParamRequest, SetStreamingSessionParamResponse,
-    StartSteamVrStreamingResponse, SteamVrState, StreamFramingParam, StreamingDebugOptionsEvent,
-    TrackDirection, TransportParam, UpdateSteamVrAppEvent, UpdateSteamVrStateEvent,
-    VR_EYE_TRACK_LEFT, VR_EYE_TRACK_RIGHT, VideoBitDepthKind, VideoCodecParam, VideoTrack,
+    StartSteamVrStreamingResponse, SteamVrState, StopSteamVrStreamingResponse, StreamFramingParam,
+    StreamingDebugOptionsEvent, TrackDirection, TransportParam, UpdateSteamVrAppEvent,
+    UpdateSteamVrStateEvent, VR_EYE_TRACK_LEFT, VR_EYE_TRACK_RIGHT, VideoBitDepthKind,
+    VideoCodecParam, VideoTrack,
 };
 
 use crate::daemon_core::DaemonCore;
@@ -26,9 +27,19 @@ use crate::wireless_stream::{
 
 impl DaemonCore {
     pub(in crate::daemon_core) fn handle_launch_steamvr_request(&mut self, request_id: String) {
-        if let Some(session) = self.authorized_session_mut() {
-            session.wireless.steamvr_state = SteamVrState::Ready;
-        }
+        let openxr_owns_vr = self.openxr_registry.active_session_count() > 0
+            || self.pending_openxr_session_exit_deadline.is_some();
+        let target_state = if let Some(session) = self.authorized_session_mut() {
+            if !openxr_owns_vr {
+                session.wireless.hmd_launched_vr = true;
+            }
+            if session.wireless.steamvr_state != SteamVrState::Streaming {
+                session.wireless.steamvr_state = SteamVrState::Ready;
+            }
+            session.wireless.steamvr_state
+        } else {
+            SteamVrState::Ready
+        };
         self.send_ch1_envelope(&Ch1EventEnvelope::Auth(
             AuthCh1Event::LaunchSteamVrResponse(LaunchSteamVrResponse {
                 request_id,
@@ -37,7 +48,7 @@ impl DaemonCore {
         ));
         self.send_ch1_envelope(&Ch1EventEnvelope::Auth(AuthCh1Event::UpdateSteamVrState(
             UpdateSteamVrStateEvent {
-                steamvr_state: SteamVrState::Ready.as_i32(),
+                steamvr_state: target_state.as_i32(),
             },
         )));
     }
@@ -46,6 +57,42 @@ impl DaemonCore {
         &mut self,
         request_id: String,
     ) {
+        let active_openxr_sessions = self.openxr_registry.active_session_count();
+        let has_recreate_grace_client = self.pending_openxr_session_exit_deadline.is_some()
+            && self.openxr_registry.has_connected_clients();
+        let hmd_launched_vr = self
+            .authorized_session()
+            .is_some_and(|s| s.wireless.hmd_launched_vr);
+
+        if active_openxr_sessions == 0 && !has_recreate_grace_client && !hmd_launched_vr {
+            tracing::warn!(
+                target: super::LOG_TARGET,
+                request_id = %request_id,
+                "rejecting StartSteamVrStreamingRequest with 0 active OpenXR sessions and no recreate grace client"
+            );
+            self.pending_openxr_session_exit_deadline = None;
+            if let Some(session) = self.authorized_session_mut() {
+                session.wireless.steamvr_state = SteamVrState::Standby;
+                session.wireless.hmd_launched_vr = false;
+            }
+            self.publish_state_snapshot();
+            self.send_ch1_envelope(&Ch1EventEnvelope::Auth(
+                AuthCh1Event::StartSteamVrStreamingResponse(StartSteamVrStreamingResponse {
+                    request_id,
+                    result: Some(RpcResult::new(
+                        RESULT_CODE_INVALID_STREAMING_CONTENT_PARAM,
+                        "No active OpenXR session",
+                    )),
+                }),
+            ));
+            self.send_ch1_envelope(&Ch1EventEnvelope::Auth(AuthCh1Event::UpdateSteamVrState(
+                UpdateSteamVrStateEvent {
+                    steamvr_state: SteamVrState::Standby.as_i32(),
+                },
+            )));
+            return;
+        }
+
         let channels = match self.stage_stage2_inbound_channels(2) {
             Ok(ch) => ch,
             Err(err) => {
@@ -77,7 +124,12 @@ impl DaemonCore {
         );
         self.vr_resolved_codec = resolved_codec;
 
-        self.pending_openxr_session_exit_deadline = None;
+        // 仅在存在真实活跃 OpenXR 会话时清除重建宽限计时器；
+        // 若正处于 0 活跃会话的 800ms 重建宽限期内（例如 Proton 预检 9ms 销毁会话后尚未断连），
+        // 必须保留该计时器，确保后续客户端断连或宽限期到期时自动拆轨退回桌面。
+        if active_openxr_sessions > 0 {
+            self.pending_openxr_session_exit_deadline = None;
+        }
         let negotiated_period_ns = (1_000_000_000_u64 / u64::from(vr_cfg.refresh_rate.max(1)))
             .clamp(1_000_000, 100_000_000);
         self.display_period_ns = negotiated_period_ns as i64;
@@ -220,6 +272,9 @@ impl DaemonCore {
         };
 
         self.reset_abr_for_active_mode();
+        self.refresh_streaming_telemetry_metadata();
+        self.push_streaming_telemetry();
+        self.publish_state_snapshot();
 
         self.send_ch1_envelope(&Ch1EventEnvelope::Auth(
             AuthCh1Event::StreamingDebugOptions(StreamingDebugOptionsEvent {
@@ -252,14 +307,130 @@ impl DaemonCore {
             },
         )));
 
-        self.refresh_streaming_telemetry_metadata();
+        self.sync_host_input_capture_config();
+    }
+
+    /// 响应头显主动发来的 `StopSteamVRStreamingRequest`：
+    /// 按官方 `ProcessPeerStopSteamVRStreamingRequest` 时序依次下发过渡态 `SetStreamingSessionParamRequest`、
+    /// `StopSteamVRStreamingResponse(Success)` 与 `UpdateSteamVRStateEvent(Standby=1)`，让头显立刻退出 VR 返回桌面。
+    pub(in crate::daemon_core) fn handle_stop_steamvr_streaming_request(
+        &mut self,
+        request_id: String,
+    ) {
+        tracing::info!(
+            target: super::LOG_TARGET,
+            request_id = %request_id,
+            "received StopSteamVRStreamingRequest from headset; tearing down VR stream to desktop"
+        );
+        self.pending_openxr_session_exit_deadline = None;
+        let was_vr_stereo = self
+            .authorized_session()
+            .is_some_and(|s| s.wireless.active_mode == ActiveStreamingMode::VrStereo);
+        if !was_vr_stereo {
+            let Some(session) = self.authorized_session_mut() else {
+                return;
+            };
+            session.wireless.hmd_launched_vr = false;
+            session.wireless.steamvr_state = SteamVrState::Standby;
+            self.publish_state_snapshot();
+            self.send_ch1_envelope(&Ch1EventEnvelope::Auth(
+                AuthCh1Event::StopSteamVrStreamingResponse(StopSteamVrStreamingResponse {
+                    request_id,
+                    result: Some(RpcResult::success()),
+                }),
+            ));
+            self.send_ch1_envelope(&Ch1EventEnvelope::Auth(AuthCh1Event::UpdateSteamVrState(
+                UpdateSteamVrStateEvent {
+                    steamvr_state: SteamVrState::Standby.as_i32(),
+                },
+            )));
+            return;
+        }
+        let Some((session_id, audio_tracks, control_track)) =
+            self.authorized_session_mut().map(|session| {
+                session.set_video_streaming_active(false);
+                session.wireless.cancel_draining_vr_workers();
+                if let Some(worker) = session.wireless.vr_worker.take() {
+                    session.wireless.retire_vr_worker(worker);
+                }
+                session.wireless.last_stream_frame_at = None;
+                session.wireless.udp_probe = None;
+                session.wireless.hmd_vr_left_channel = None;
+                session.wireless.hmd_vr_right_channel = None;
+                session.tracking_ingestor.reset();
+                session.wireless.hmd_launched_vr = false;
+                session.wireless.steamvr_state = SteamVrState::Standby;
+                session.wireless.active_mode = ActiveStreamingMode::Idle;
+                session.wireless.streaming_telemetry = StreamingTelemetryView::default();
+                (
+                    session.wireless.session_id.clone(),
+                    session.wireless.base_audio_tracks(),
+                    session.wireless.base_control_track(),
+                )
+            })
+        else {
+            return;
+        };
+        self.collect_retiring_workers();
+        self.audio_bridge.set_direct_media_streaming(None);
+        self.apply_hmd_link_telemetry_to_view();
+        if let Err(err) = self.stage_stage2_inbound_channels(0) {
+            tracing::warn!(
+                target: super::LOG_TARGET,
+                ?err,
+                "failed to stage base inbound channels while handling StopSteamVRStreamingRequest"
+            );
+        }
+
+        let pc_uptime_ms = MonotonicNs::now_non_negative_us() / 1_000;
+        let tr_req_id = generate_short_wire_id();
+        if let Some(session) = self.authorized_session_mut() {
+            session.wireless.latest_session_param_req_id = Some(tr_req_id.clone());
+        }
+        let transition_req = SetStreamingSessionParamRequest {
+            request_id: tr_req_id,
+            action_type: SessionActionType::Transition.as_i32(),
+            session_param: Some(SessionParam {
+                session_id,
+                session_name: DEFAULT_SESSION_NAME.to_owned(),
+                audio_tracks,
+                video_tracks: Vec::new(),
+                control_track: Some(control_track),
+                udp_probe: None,
+            }),
+            config_json: String::new(),
+            audio_config_json: String::new(),
+        };
+
         self.push_streaming_telemetry();
         self.sync_host_input_capture_config();
         self.publish_state_snapshot();
+
+        self.send_ch1_envelope(&Ch1EventEnvelope::Auth(
+            AuthCh1Event::SetStreamingSessionParamRequest(Box::new(transition_req)),
+        ));
+        self.send_ch1_envelope(&Ch1EventEnvelope::Auth(
+            AuthCh1Event::StopSteamVrStreamingResponse(StopSteamVrStreamingResponse {
+                request_id,
+                result: Some(RpcResult::success()),
+            }),
+        ));
+        self.send_ch1_envelope(&Ch1EventEnvelope::Auth(AuthCh1Event::UpdateSteamVrState(
+            UpdateSteamVrStateEvent {
+                steamvr_state: SteamVrState::Standby.as_i32(),
+            },
+        )));
+        self.send_ch1_envelope(&Ch1EventEnvelope::Auth(
+            AuthCh1Event::StreamingDebugOptions(StreamingDebugOptionsEvent {
+                mode: 2,
+                pc_uptime_ms,
+            }),
+        ));
     }
 
     /// 优雅退出 VR 串流并通知头显切回桌面流（严格按 `S10b` 时序）。
     pub fn exit_vr_streaming_to_desktop(&mut self) -> Result<(), String> {
+        self.pending_openxr_session_exit_deadline = None;
         let draining_worker = {
             let Some(session) = self.authorized_session_mut() else {
                 return Err(
@@ -273,6 +444,7 @@ impl DaemonCore {
             session.wireless.hmd_vr_left_channel = None;
             session.wireless.hmd_vr_right_channel = None;
             session.tracking_ingestor.reset();
+            session.wireless.hmd_launched_vr = false;
             session.wireless.steamvr_state = SteamVrState::Standby;
             session.wireless.active_mode = ActiveStreamingMode::Idle;
             session.wireless.streaming_telemetry = StreamingTelemetryView::default();
@@ -333,6 +505,11 @@ impl DaemonCore {
             )),
         ];
 
+        // 先对外广播最新 Idle 快照再触发异步排空发送退出帧，避免对端已收到 Standby(1) 时 state_rx 仍残留 VrStereo
+        self.push_streaming_telemetry();
+        self.sync_host_input_capture_config();
+        self.publish_state_snapshot();
+
         if let Some(worker) = draining_worker {
             let exit_frames: Vec<Bytes> = exit_envelopes
                 .iter()
@@ -350,9 +527,6 @@ impl DaemonCore {
             }
         }
 
-        self.push_streaming_telemetry();
-        self.sync_host_input_capture_config();
-        self.publish_state_snapshot();
         Ok(())
     }
 

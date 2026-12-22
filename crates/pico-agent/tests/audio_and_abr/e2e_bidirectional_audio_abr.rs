@@ -21,11 +21,11 @@ use pico_protocol::config::{HostConnectPolicy, VerificationMode};
 use pico_protocol::frame::CHANNEL_DEFAULT_PICO_CONNECT;
 use pico_protocol::messages::{
     AudioCodecParam, AudioTrack, ConnectionType, ControlTrack, DEFAULT_SESSION_NAME,
-    DEFAULT_STREAM_FRAMING_MODE, DisplayResolution, DisplayStreamingParam, SessionActionType,
-    SessionParam, SetStreamingSessionParamResponse, StartDisplayStreamingRequest,
-    StartSteamVrStreamingRequest, StreamFramingParam, TrackDirection, TransportParam,
-    UpdateDesktopStreamingStatisticsEvent, VR_EYE_TRACK_LEFT, VR_EYE_TRACK_RIGHT, VideoCodecKind,
-    VideoCodecParam, VideoTrack,
+    DEFAULT_STREAM_FRAMING_MODE, DisplayResolution, DisplayStreamingParam, LaunchSteamVrRequest,
+    SessionActionType, SessionParam, SetStreamingSessionParamResponse,
+    StartDisplayStreamingRequest, StartSteamVrStreamingRequest, StreamFramingParam, TrackDirection,
+    TransportParam, UpdateDesktopStreamingStatisticsEvent, VR_EYE_TRACK_LEFT, VR_EYE_TRACK_RIGHT,
+    VideoCodecKind, VideoCodecParam, VideoTrack,
 };
 use pico_protocol::tracking::{SessionControlEvent, decode_session_control_event};
 use tokio::io::AsyncWriteExt;
@@ -434,6 +434,13 @@ async fn e2e_bidirectional_ch03_audio_and_abr_autoratepanel_and_telemetry() {
     )
     .await;
 
+    let launch_vr =
+        Ch1EventEnvelope::Auth(AuthCh1Event::LaunchSteamVrRequest(LaunchSteamVrRequest {
+            request_id: "reqVrLaunch001".to_owned(),
+        }));
+    tcp.write_all(&encode_ch1_mux_frame(CHANNEL_DEFAULT_PICO_CONNECT, &launch_vr).unwrap())
+        .await
+        .unwrap();
     let start_vr = Ch1EventEnvelope::Auth(AuthCh1Event::StartSteamVrStreamingRequest(
         StartSteamVrStreamingRequest {
             request_id: "reqVr001".to_owned(),

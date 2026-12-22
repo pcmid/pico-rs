@@ -472,6 +472,20 @@ pub struct StartSteamVrStreamingResponse {
 }
 
 #[derive(Clone, PartialEq, Eq, prost::Message)]
+pub struct StopSteamVrStreamingRequest {
+    #[prost(string, tag = "101")]
+    pub request_id: String,
+}
+
+#[derive(Clone, PartialEq, Eq, prost::Message)]
+pub struct StopSteamVrStreamingResponse {
+    #[prost(string, tag = "101")]
+    pub request_id: String,
+    #[prost(message, optional, tag = "102")]
+    pub result: Option<RpcResult>,
+}
+
+#[derive(Clone, PartialEq, Eq, prost::Message)]
 pub struct UpdateSteamVrAppEvent {
     #[prost(int32, tag = "101")]
     pub state_or_valid: i32,

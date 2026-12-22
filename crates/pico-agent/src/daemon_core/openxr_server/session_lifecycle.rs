@@ -33,6 +33,9 @@ impl DaemonCore {
     }
 
     pub(in crate::daemon_core) fn on_first_openxr_session_created(&mut self) {
+        if let Some(session) = self.authorized_session_mut() {
+            session.wireless.hmd_launched_vr = false;
+        }
         if !self.is_vr_game_env_ready() {
             return;
         }
@@ -64,9 +67,13 @@ impl DaemonCore {
         };
         if mode_and_state.0 == ActiveStreamingMode::VrStereo {
             let _ = self.exit_vr_streaming_to_desktop();
-        } else if mode_and_state.1 == SteamVrState::Ready {
+        } else if matches!(
+            mode_and_state.1,
+            SteamVrState::Ready | SteamVrState::Streaming
+        ) {
             if let Some(session) = self.authorized_session_mut() {
                 session.wireless.steamvr_state = SteamVrState::Standby;
+                session.wireless.hmd_launched_vr = false;
             }
             self.send_ch1_envelope(&Ch1EventEnvelope::Auth(AuthCh1Event::UpdateSteamVrState(
                 UpdateSteamVrStateEvent {
@@ -83,18 +90,29 @@ impl DaemonCore {
                 let removed = self
                     .openxr_registry
                     .on_client_socket_disconnected(client_id);
-                let had_pending_grace = if !self.openxr_registry.has_connected_clients() {
+                let no_clients_left = !self.openxr_registry.has_connected_clients();
+                let had_pending_grace = if no_clients_left {
                     self.pending_openxr_session_exit_deadline.take().is_some()
                 } else {
                     false
                 };
-                if removed > 0 || had_pending_grace {
-                    if self.openxr_registry.active_session_count() == 0
-                        && (prev_count > 0 || had_pending_grace)
-                    {
-                        self.pending_openxr_session_exit_deadline = None;
-                        self.on_last_openxr_session_exited();
-                    }
+                let vr_still_engaged = self.authorized_session().is_some_and(|s| {
+                    !s.wireless.hmd_launched_vr
+                        && (s.wireless.active_mode == ActiveStreamingMode::VrStereo
+                            || matches!(
+                                s.wireless.steamvr_state,
+                                SteamVrState::Ready | SteamVrState::Streaming
+                            ))
+                });
+                let should_exit_vr = self.openxr_registry.active_session_count() == 0
+                    && ((removed > 0 && prev_count > 0)
+                        || had_pending_grace
+                        || (no_clients_left && vr_still_engaged));
+                if should_exit_vr {
+                    self.pending_openxr_session_exit_deadline = None;
+                    self.on_last_openxr_session_exited();
+                    self.publish_state_snapshot();
+                } else if removed > 0 || had_pending_grace {
                     self.publish_state_snapshot();
                 }
             }

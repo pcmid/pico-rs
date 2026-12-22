@@ -18,8 +18,9 @@ use crate::messages::{
     SetStreamingSessionParamResponse, StartDisplayDetectRequest, StartDisplayDetectResponse,
     StartDisplayStreamingRequest, StartDisplayStreamingResponse, StartSteamVrStreamingRequest,
     StartSteamVrStreamingResponse, StopDisplayStreamingRequest, StopDisplayStreamingResponse,
-    StreamingDebugOptionsEvent, UpdateDesktopStreamingStatisticsEvent, UpdateDeviceStateEvent,
-    UpdateDisplayEvent, UpdateDisplayLayoutEvent, UpdateGameEnvStateEvent, UpdateSteamVrAppEvent,
+    StopSteamVrStreamingRequest, StopSteamVrStreamingResponse, StreamingDebugOptionsEvent,
+    UpdateDesktopStreamingStatisticsEvent, UpdateDeviceStateEvent, UpdateDisplayEvent,
+    UpdateDisplayLayoutEvent, UpdateGameEnvStateEvent, UpdateSteamVrAppEvent,
     UpdateSteamVrStateEvent, XrShellInputButtonEvent,
 };
 
@@ -79,6 +80,8 @@ pub enum AuthCh1Event {
     LaunchSteamVrResponse(LaunchSteamVrResponse),
     StartSteamVrStreamingRequest(StartSteamVrStreamingRequest),
     StartSteamVrStreamingResponse(StartSteamVrStreamingResponse),
+    StopSteamVrStreamingRequest(StopSteamVrStreamingRequest),
+    StopSteamVrStreamingResponse(StopSteamVrStreamingResponse),
     UpdateSteamVrApp(UpdateSteamVrAppEvent),
     ChangeBodyTrackingState(ChangeBodyTrackingStateEvent),
     ChangeHandTrackingState(ChangeHandTrackingStateEvent),
@@ -127,6 +130,8 @@ impl AuthCh1Event {
             Self::LaunchSteamVrResponse(_) => "LaunchSteamVRResponse",
             Self::StartSteamVrStreamingRequest(_) => "StartSteamVRStreamingRequest",
             Self::StartSteamVrStreamingResponse(_) => "StartSteamVRStreamingResponse",
+            Self::StopSteamVrStreamingRequest(_) => "StopSteamVRStreamingRequest",
+            Self::StopSteamVrStreamingResponse(_) => "StopSteamVRStreamingResponse",
             Self::UpdateSteamVrApp(_) => "UpdateSteamVRAppEvent",
             Self::ChangeBodyTrackingState(_) => "ChangeBodyTrackingStateEvent",
             Self::ChangeHandTrackingState(_) => "ChangeHandTrackingStateEvent",
@@ -219,6 +224,8 @@ pub fn encode_ch1_event(envelope: &Ch1EventEnvelope) -> Bytes {
             AuthCh1Event::LaunchSteamVrResponse(m) => m.encode_to_vec(),
             AuthCh1Event::StartSteamVrStreamingRequest(m) => m.encode_to_vec(),
             AuthCh1Event::StartSteamVrStreamingResponse(m) => m.encode_to_vec(),
+            AuthCh1Event::StopSteamVrStreamingRequest(m) => m.encode_to_vec(),
+            AuthCh1Event::StopSteamVrStreamingResponse(m) => m.encode_to_vec(),
             AuthCh1Event::UpdateSteamVrApp(m) => m.encode_to_vec(),
             AuthCh1Event::ChangeBodyTrackingState(m) => m.encode_to_vec(),
             AuthCh1Event::ChangeHandTrackingState(m) => m.encode_to_vec(),
@@ -416,6 +423,12 @@ pub fn decode_ch1_event(raw_event_bytes: &[u8]) -> Result<Ch1EventEnvelope, Prot
                 StartSteamVrStreamingResponse::decode(body)?,
             ))
         }
+        "StopSteamVRStreamingRequest" => Ch1EventEnvelope::Auth(
+            AuthCh1Event::StopSteamVrStreamingRequest(StopSteamVrStreamingRequest::decode(body)?),
+        ),
+        "StopSteamVRStreamingResponse" => Ch1EventEnvelope::Auth(
+            AuthCh1Event::StopSteamVrStreamingResponse(StopSteamVrStreamingResponse::decode(body)?),
+        ),
         "UpdateSteamVRAppEvent" => Ch1EventEnvelope::Auth(AuthCh1Event::UpdateSteamVrApp(
             UpdateSteamVrAppEvent::decode(body)?,
         )),

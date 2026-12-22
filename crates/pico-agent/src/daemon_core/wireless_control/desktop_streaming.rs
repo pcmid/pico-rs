@@ -167,6 +167,7 @@ impl DaemonCore {
             if let Some(vr_worker) = session.wireless.vr_worker.take() {
                 session.wireless.retire_vr_worker(vr_worker);
             }
+            session.wireless.hmd_launched_vr = false;
             session.wireless.desktop_codec = desktop_codec;
             session.wireless.desktop_tracks = staged_tracks;
             let active_tracks = session.wireless.desktop_tracks.len().max(1) as u32;

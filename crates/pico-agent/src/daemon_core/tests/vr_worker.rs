@@ -10,8 +10,8 @@ use pico_protocol::messages::{
 
 use super::super::*;
 use super::harness::{
-    PchTestHarness, SharedTestAudioBackend, drain_outbound_ch1_envelopes,
-    setup_authorized_core_for_pch_test,
+    DAEMON_CORE_GPU_LOCK, PchTestHarness, SharedTestAudioBackend, drain_outbound_ch1_envelopes,
+    setup_authorized_core_for_pch_test, wait_outbound_ch1_envelopes_matching,
 };
 use crate::connection_slot::{AuthorizedSession, ConnectionSlot};
 
@@ -233,6 +233,7 @@ async fn vr_worker_full_queue_never_falls_back_to_default_openxr_frame_drainer()
 #[tokio::test(flavor = "current_thread")]
 async fn vr_hevc10_effective_coded_tracks_and_xrizer_session_recreate_grace_and_stale_transition_guard()
  {
+    let _gpu_guard = DAEMON_CORE_GPU_LOCK.lock().await;
     use pico_ipc::control::{VideoCodecCapability, VrCodecPreference, VrResolutionPreset};
     use pico_ipc::render::{
         CreateSessionOk, CreateSessionRequest, DestroySessionRequest, RenderHandshakeOk,
@@ -447,7 +448,17 @@ async fn vr_hevc10_effective_coded_tracks_and_xrizer_session_recreate_grace_and_
     // 5) 模拟连续两次 Transition (T1 -> T2) 后立即重进 VR 时：
     //    无论是更早的 T1 还是 T2 的迟到响应，或前一次同模式 SteamVr 请求的迟到响应，均被 latest_session_param_req_id 精准拦截！
     let _ = core.exit_vr_streaming_to_desktop();
-    let stale_tr1_id = drain_outbound_ch1_envelopes(&mut out_rx)
+    let stale_tr1_id =
+        wait_outbound_ch1_envelopes_matching(&mut out_rx, Duration::from_secs(2), |envs| {
+            envs.iter().any(|e| {
+                matches!(
+                    e,
+                    Ch1EventEnvelope::Auth(AuthCh1Event::SetStreamingSessionParamRequest(r))
+                        if r.action_type == SessionActionType::Transition.as_i32()
+                )
+            })
+        })
+        .await
         .into_iter()
         .find_map(|e| match e {
             Ch1EventEnvelope::Auth(AuthCh1Event::SetStreamingSessionParamRequest(r))
@@ -544,4 +555,493 @@ async fn vr_hevc10_effective_coded_tracks_and_xrizer_session_recreate_grace_and_
         core.authorized_session().unwrap().wireless.active_mode,
         ActiveStreamingMode::Idle
     );
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn proton_probe_grace_window_start_vr_and_disconnect_or_expiry_never_deadlocks_vr() {
+    let _gpu_guard = DAEMON_CORE_GPU_LOCK.lock().await;
+    use pico_ipc::control::VideoCodecCapability;
+    use pico_ipc::render::{
+        CreateSessionOk, CreateSessionRequest, DestroySessionRequest, RenderHandshakeRequest,
+        RenderOkEnvelope, RenderRequestEnvelope,
+    };
+    use pico_ipc::version::IpcVersion;
+    use pico_protocol::messages::{
+        RESULT_CODE_INVALID_STREAMING_CONTENT_PARAM, StartSteamVrStreamingRequest, SteamVrState,
+        StopSteamVrStreamingRequest,
+    };
+
+    let PchTestHarness {
+        mut core,
+        mut out_rx,
+        ..
+    } = setup_authorized_core_for_pch_test("proton-probe-vr-exit", false, None, None);
+    core.host_capabilities
+        .video_and_memory
+        .supported_codecs
+        .push(VideoCodecCapability::Hevc10Bit);
+    core.sync_vr_encode_config_from_streaming();
+    let _ = drain_outbound_ch1_envelopes(&mut out_rx);
+
+    // -------------------------------------------------------------------------
+    // 场景 1（实机 22:39:10 复现）：Proton 预检 CreateSession -> 9ms 后 DestroySession（socket 仍活，挂 800ms 宽限期）
+    // -> 宽限期内头显发来 StartSteamVrStreamingRequest -> 不得清空宽限期；
+    // -> 随后预检进程关闭 openxr.sock (ClientDisconnected) 且无新游戏会话接入 -> 必须立刻拆轨退出 VR 回桌面！
+    // -------------------------------------------------------------------------
+    let _ = core
+        .process_render_request(
+            101,
+            RenderRequestEnvelope::Handshake(RenderHandshakeRequest {
+                client_version: IpcVersion::CURRENT,
+                application_name: "proton-vr-probe".to_owned(),
+                attach_client_token: None,
+            }),
+            Vec::new(),
+        )
+        .0
+        .unwrap();
+    let sid1 = match core
+        .process_render_request(
+            101,
+            RenderRequestEnvelope::CreateSession(CreateSessionRequest {
+                vulkan_device_uuid: [0x21; 16],
+            }),
+            Vec::new(),
+        )
+        .0
+        .unwrap()
+    {
+        RenderOkEnvelope::CreateSession(CreateSessionOk { session_id }) => session_id,
+        other => panic!("unexpected: {other:?}"),
+    };
+    let ready_envs = drain_outbound_ch1_envelopes(&mut out_rx);
+    assert!(ready_envs.iter().any(|e| matches!(
+        e,
+        Ch1EventEnvelope::Auth(AuthCh1Event::UpdateSteamVrState(ev))
+            if ev.steamvr_state == SteamVrState::Ready.as_i32()
+    )));
+
+    let _ = core
+        .process_render_request(
+            101,
+            RenderRequestEnvelope::DestroySession(DestroySessionRequest { session_id: sid1 }),
+            Vec::new(),
+        )
+        .0
+        .unwrap();
+    assert_eq!(core.openxr_registry.active_session_count(), 0);
+    let grace_before_start = core
+        .next_openxr_session_exit_deadline()
+        .expect("DestroySession on live socket must arm 800ms recreate grace");
+
+    // 宽限期内头显响应 Ready(2) 发来 StartSteamVrStreamingRequest
+    core.handle_auth_ch1(AuthCh1Event::StartSteamVrStreamingRequest(
+        StartSteamVrStreamingRequest {
+            request_id: "probe_start_in_grace".to_owned(),
+        },
+    ));
+    assert_eq!(
+        core.next_openxr_session_exit_deadline(),
+        Some(grace_before_start),
+        "StartSteamVrStreamingRequest with 0 active sessions MUST preserve 800ms grace deadline"
+    );
+    assert_eq!(
+        core.authorized_session().unwrap().wireless.active_mode,
+        ActiveStreamingMode::VrStereo
+    );
+    let _ = drain_outbound_ch1_envelopes(&mut out_rx);
+
+    // 预检进程退出关闭 openxr.sock：尽管 prev_count==0 且 removed==0，必须立刻触发退出 VR 回桌面！
+    core.handle_render_event(crate::openxr_ipc::RenderServerEvent::ClientDisconnected {
+        client_id: 101,
+    });
+    assert!(core.next_openxr_session_exit_deadline().is_none());
+    assert_eq!(
+        core.authorized_session().unwrap().wireless.active_mode,
+        ActiveStreamingMode::Idle
+    );
+    assert_eq!(
+        core.authorized_session().unwrap().wireless.steamvr_state,
+        SteamVrState::Standby
+    );
+    let exit_envs =
+        wait_outbound_ch1_envelopes_matching(&mut out_rx, Duration::from_secs(2), |envs| {
+            envs.iter().any(|e| {
+                matches!(
+                    e,
+                    Ch1EventEnvelope::Auth(AuthCh1Event::SetStreamingSessionParamRequest(r))
+                        if r.action_type == SessionActionType::Transition.as_i32()
+                )
+            }) && envs.iter().any(|e| {
+                matches!(
+                    e,
+                    Ch1EventEnvelope::Auth(AuthCh1Event::UpdateSteamVrState(ev))
+                        if ev.steamvr_state == SteamVrState::Standby.as_i32()
+                )
+            })
+        })
+        .await;
+    assert!(exit_envs.iter().any(|e| matches!(
+        e,
+        Ch1EventEnvelope::Auth(AuthCh1Event::SetStreamingSessionParamRequest(r))
+            if r.action_type == SessionActionType::Transition.as_i32()
+                && r.session_param.as_ref().is_some_and(|sp| sp.video_tracks.is_empty())
+    )));
+    assert!(exit_envs.iter().any(|e| matches!(
+        e,
+        Ch1EventEnvelope::Auth(AuthCh1Event::UpdateSteamVrState(ev))
+            if ev.steamvr_state == SteamVrState::Standby.as_i32()
+    )));
+
+    // -------------------------------------------------------------------------
+    // 场景 2（反向竞态）：ClientDisconnected 已先退回 Standby(1) 后，头显在途迟到的 StartSteamVrStreamingRequest 到达
+    // -> 必须明确拒绝并回推 Standby(1)，绝不得拉起 0 会话 VrStereo！
+    // -------------------------------------------------------------------------
+    core.handle_auth_ch1(AuthCh1Event::StartSteamVrStreamingRequest(
+        StartSteamVrStreamingRequest {
+            request_id: "stale_in_flight_start".to_owned(),
+        },
+    ));
+    assert_eq!(
+        core.authorized_session().unwrap().wireless.active_mode,
+        ActiveStreamingMode::Idle
+    );
+    assert_eq!(
+        core.authorized_session().unwrap().wireless.steamvr_state,
+        SteamVrState::Standby
+    );
+    let reject_envs = drain_outbound_ch1_envelopes(&mut out_rx);
+    assert!(reject_envs.iter().any(|e| matches!(
+        e,
+        Ch1EventEnvelope::Auth(AuthCh1Event::StartSteamVrStreamingResponse(r))
+            if r.request_id == "stale_in_flight_start"
+                && r.result.as_ref().is_some_and(|res| res.result_code == RESULT_CODE_INVALID_STREAMING_CONTENT_PARAM)
+    )));
+    assert!(reject_envs.iter().any(|e| matches!(
+        e,
+        Ch1EventEnvelope::Auth(AuthCh1Event::UpdateSteamVrState(ev))
+            if ev.steamvr_state == SteamVrState::Standby.as_i32()
+    )));
+    assert!(!reject_envs.iter().any(|e| matches!(
+        e,
+        Ch1EventEnvelope::Auth(AuthCh1Event::SetStreamingSessionParamRequest(r))
+            if r.action_type == SessionActionType::SteamVr.as_i32()
+    )));
+
+    // -------------------------------------------------------------------------
+    // 场景 3（宽限期超时兜底）：预检进程销毁会话后卡住不断开 openxr.sock，宽限期内拉起 VrStereo 后
+    // 800ms 到期无新会话创建 -> expire_pending_openxr_session_exit 必须自动拆轨退回桌面！
+    // -------------------------------------------------------------------------
+    let _ = core
+        .process_render_request(
+            102,
+            RenderRequestEnvelope::Handshake(RenderHandshakeRequest {
+                client_version: IpcVersion::CURRENT,
+                application_name: "hanging-probe".to_owned(),
+                attach_client_token: None,
+            }),
+            Vec::new(),
+        )
+        .0
+        .unwrap();
+    let sid2 = match core
+        .process_render_request(
+            102,
+            RenderRequestEnvelope::CreateSession(CreateSessionRequest {
+                vulkan_device_uuid: [0x22; 16],
+            }),
+            Vec::new(),
+        )
+        .0
+        .unwrap()
+    {
+        RenderOkEnvelope::CreateSession(CreateSessionOk { session_id }) => session_id,
+        other => panic!("unexpected: {other:?}"),
+    };
+    let _ = drain_outbound_ch1_envelopes(&mut out_rx);
+    let _ = core
+        .process_render_request(
+            102,
+            RenderRequestEnvelope::DestroySession(DestroySessionRequest { session_id: sid2 }),
+            Vec::new(),
+        )
+        .0
+        .unwrap();
+    core.handle_auth_ch1(AuthCh1Event::StartSteamVrStreamingRequest(
+        StartSteamVrStreamingRequest {
+            request_id: "hang_start_in_grace".to_owned(),
+        },
+    ));
+    let _ = drain_outbound_ch1_envelopes(&mut out_rx);
+    let deadline = core
+        .next_openxr_session_exit_deadline()
+        .expect("grace deadline must remain armed when active_session_count == 0");
+    core.expire_pending_openxr_session_exit(deadline);
+    assert_eq!(
+        core.authorized_session().unwrap().wireless.active_mode,
+        ActiveStreamingMode::Idle
+    );
+    assert_eq!(
+        core.authorized_session().unwrap().wireless.steamvr_state,
+        SteamVrState::Standby
+    );
+    let expire_envs =
+        wait_outbound_ch1_envelopes_matching(&mut out_rx, Duration::from_secs(2), |envs| {
+            envs.iter().any(|e| {
+                matches!(
+                    e,
+                    Ch1EventEnvelope::Auth(AuthCh1Event::SetStreamingSessionParamRequest(r))
+                        if r.action_type == SessionActionType::Transition.as_i32()
+                )
+            }) && envs.iter().any(|e| {
+                matches!(
+                    e,
+                    Ch1EventEnvelope::Auth(AuthCh1Event::UpdateSteamVrState(ev))
+                        if ev.steamvr_state == SteamVrState::Standby.as_i32()
+                )
+            })
+        })
+        .await;
+    assert!(expire_envs.iter().any(|e| matches!(
+        e,
+        Ch1EventEnvelope::Auth(AuthCh1Event::SetStreamingSessionParamRequest(r))
+            if r.action_type == SessionActionType::Transition.as_i32()
+    )));
+    assert!(expire_envs.iter().any(|e| matches!(
+        e,
+        Ch1EventEnvelope::Auth(AuthCh1Event::UpdateSteamVrState(ev))
+            if ev.steamvr_state == SteamVrState::Standby.as_i32()
+    )));
+    core.handle_render_event(crate::openxr_ipc::RenderServerEvent::ClientDisconnected {
+        client_id: 102,
+    });
+    let _ = drain_outbound_ch1_envelopes(&mut out_rx);
+
+    // -------------------------------------------------------------------------
+    // 场景 4（正常 xrizer 快速重建不受误伤）：宽限期内收到 StartSteamVrStreamingRequest 后，
+    // 35ms 内同一客户端重建 CreateSession(sid4) -> 清空宽限期并无缝保持 VrStereo；
+    // 随后头显主动发 StopSteamVRStreamingRequest -> 按官方顺序下发 Transition -> Response -> Standby(1)。
+    // -------------------------------------------------------------------------
+    let _ = core
+        .process_render_request(
+            103,
+            RenderRequestEnvelope::Handshake(RenderHandshakeRequest {
+                client_version: IpcVersion::CURRENT,
+                application_name: "xrizer-real-game".to_owned(),
+                attach_client_token: None,
+            }),
+            Vec::new(),
+        )
+        .0
+        .unwrap();
+    let sid3 = match core
+        .process_render_request(
+            103,
+            RenderRequestEnvelope::CreateSession(CreateSessionRequest {
+                vulkan_device_uuid: [0x23; 16],
+            }),
+            Vec::new(),
+        )
+        .0
+        .unwrap()
+    {
+        RenderOkEnvelope::CreateSession(CreateSessionOk { session_id }) => session_id,
+        other => panic!("unexpected: {other:?}"),
+    };
+    let _ = drain_outbound_ch1_envelopes(&mut out_rx);
+    let _ = core
+        .process_render_request(
+            103,
+            RenderRequestEnvelope::DestroySession(DestroySessionRequest { session_id: sid3 }),
+            Vec::new(),
+        )
+        .0
+        .unwrap();
+    core.handle_auth_ch1(AuthCh1Event::StartSteamVrStreamingRequest(
+        StartSteamVrStreamingRequest {
+            request_id: "xrizer_start_in_grace".to_owned(),
+        },
+    ));
+    let _ = drain_outbound_ch1_envelopes(&mut out_rx);
+    assert!(core.next_openxr_session_exit_deadline().is_some());
+
+    let _sid4 = match core
+        .process_render_request(
+            103,
+            RenderRequestEnvelope::CreateSession(CreateSessionRequest {
+                vulkan_device_uuid: [0x23; 16],
+            }),
+            Vec::new(),
+        )
+        .0
+        .unwrap()
+    {
+        RenderOkEnvelope::CreateSession(CreateSessionOk { session_id }) => session_id,
+        other => panic!("unexpected: {other:?}"),
+    };
+    assert!(core.next_openxr_session_exit_deadline().is_none());
+    assert!(drain_outbound_ch1_envelopes(&mut out_rx).is_empty());
+    assert_eq!(
+        core.authorized_session().unwrap().wireless.active_mode,
+        ActiveStreamingMode::VrStereo
+    );
+
+    // 头显端主动退出 VR（42 字节 StopSteamVRStreamingRequest）
+    core.handle_auth_ch1(AuthCh1Event::StopSteamVrStreamingRequest(
+        StopSteamVrStreamingRequest {
+            request_id: "stop_vr_1".to_owned(),
+        },
+    ));
+    assert_eq!(
+        core.authorized_session().unwrap().wireless.active_mode,
+        ActiveStreamingMode::Idle
+    );
+    assert_eq!(
+        core.authorized_session().unwrap().wireless.steamvr_state,
+        SteamVrState::Standby
+    );
+    let stop_vr_envs = drain_outbound_ch1_envelopes(&mut out_rx);
+    let stop_names: Vec<&'static str> = stop_vr_envs
+        .iter()
+        .map(Ch1EventEnvelope::event_name)
+        .collect();
+    assert_eq!(
+        &stop_names[..3],
+        &[
+            "SetStreamingSessionParamRequest",
+            "StopSteamVRStreamingResponse",
+            "UpdateSteamVRStateEvent",
+        ]
+    );
+    assert!(matches!(
+        &stop_vr_envs[0],
+        Ch1EventEnvelope::Auth(AuthCh1Event::SetStreamingSessionParamRequest(r))
+            if r.action_type == SessionActionType::Transition.as_i32()
+                && r.session_param.as_ref().is_some_and(|sp| sp.video_tracks.is_empty())
+    ));
+    assert!(matches!(
+        &stop_vr_envs[1],
+        Ch1EventEnvelope::Auth(AuthCh1Event::StopSteamVrStreamingResponse(r))
+            if r.request_id == "stop_vr_1" && r.result.as_ref().is_some_and(|res| res.result_code == 0)
+    ));
+    assert!(matches!(
+        &stop_vr_envs[2],
+        Ch1EventEnvelope::Auth(AuthCh1Event::UpdateSteamVrState(ev))
+            if ev.steamvr_state == SteamVrState::Standby.as_i32()
+    ));
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn user_disconnect_during_vr_stereo_and_ready_emits_ordered_teardown_disconnect_and_idle_state()
+ {
+    let _gpu_guard = DAEMON_CORE_GPU_LOCK.lock().await;
+    use pico_protocol::messages::{
+        LaunchSteamVrRequest, PicoConnectState, StartSteamVrStreamingRequest, SteamVrState,
+    };
+
+    // 1) VrStereo 态主动断开 -> 必须按序下发 Transition -> UpdateSteamVRState(1) -> StreamingDebugOptions
+    //    -> DisconnectFromPeerDeviceRequest(code=1, "PC app stop connecting") -> UpdateDeviceStateEvent(Idle=1)
+    let PchTestHarness {
+        mut core,
+        mut out_rx,
+        ..
+    } = setup_authorized_core_for_pch_test("vr-disconnect-order", false, None, None);
+    let _ = drain_outbound_ch1_envelopes(&mut out_rx);
+
+    core.handle_auth_ch1(AuthCh1Event::LaunchSteamVrRequest(LaunchSteamVrRequest {
+        request_id: "disc_launch".to_owned(),
+    }));
+    core.handle_auth_ch1(AuthCh1Event::StartSteamVrStreamingRequest(
+        StartSteamVrStreamingRequest {
+            request_id: "disc_start".to_owned(),
+        },
+    ));
+    let _ = drain_outbound_ch1_envelopes(&mut out_rx);
+    assert_eq!(
+        core.authorized_session().unwrap().wireless.active_mode,
+        ActiveStreamingMode::VrStereo
+    );
+
+    core.trigger_user_disconnect().unwrap();
+    assert!(matches!(core.connection, ConnectionSlot::Ch1Idle { .. }));
+    assert_eq!(core.media_gate.current_authorized_gen(), 0);
+    let vr_disc_envs = drain_outbound_ch1_envelopes(&mut out_rx);
+    let vr_disc_names: Vec<&'static str> = vr_disc_envs
+        .iter()
+        .map(Ch1EventEnvelope::event_name)
+        .collect();
+    assert_eq!(
+        vr_disc_names,
+        vec![
+            "SetStreamingSessionParamRequest",
+            "UpdateSteamVRStateEvent",
+            "StreamingDebugOptionsEvent",
+            "DisconnectFromPeerDeviceRequest",
+            "UpdateDeviceStateEvent",
+        ]
+    );
+    assert!(matches!(
+        &vr_disc_envs[0],
+        Ch1EventEnvelope::Auth(AuthCh1Event::SetStreamingSessionParamRequest(r))
+            if r.action_type == SessionActionType::Transition.as_i32()
+                && r.session_param.as_ref().is_some_and(|sp| sp.video_tracks.is_empty())
+    ));
+    assert!(matches!(
+        &vr_disc_envs[1],
+        Ch1EventEnvelope::Auth(AuthCh1Event::UpdateSteamVrState(ev))
+            if ev.steamvr_state == SteamVrState::Standby.as_i32()
+    ));
+    assert!(matches!(
+        &vr_disc_envs[3],
+        Ch1EventEnvelope::PreAuth(PreAuthCh1Event::DisconnectRequest(req))
+            if req.connection_type == ConnectionType::Tcp.as_i32()
+                && req.reason.as_ref().is_some_and(|r| r.result_code == 1 && r.description == "PC app stop connecting")
+    ));
+    assert!(matches!(
+        &vr_disc_envs[4],
+        Ch1EventEnvelope::PreAuth(PreAuthCh1Event::UpdateDeviceState(ev))
+            if ev.state_type == PicoConnectState::Idle.as_i32()
+    ));
+
+    // 2) Ready(2) 握手过渡态主动断开 -> 必须按序下发 UpdateSteamVRState(1) -> DisconnectFromPeerDeviceRequest -> UpdateDeviceStateEvent(Idle=1)
+    let PchTestHarness {
+        core: mut core2,
+        out_rx: mut out_rx2,
+        ..
+    } = setup_authorized_core_for_pch_test("ready-disconnect-order", false, None, None);
+    let _ = drain_outbound_ch1_envelopes(&mut out_rx2);
+    core2.handle_auth_ch1(AuthCh1Event::LaunchSteamVrRequest(LaunchSteamVrRequest {
+        request_id: "ready_launch".to_owned(),
+    }));
+    let _ = drain_outbound_ch1_envelopes(&mut out_rx2);
+    assert_eq!(
+        core2.authorized_session().unwrap().wireless.steamvr_state,
+        SteamVrState::Ready
+    );
+
+    core2.trigger_user_disconnect().unwrap();
+    assert!(matches!(core2.connection, ConnectionSlot::Ch1Idle { .. }));
+    let ready_disc_envs = drain_outbound_ch1_envelopes(&mut out_rx2);
+    let ready_disc_names: Vec<&'static str> = ready_disc_envs
+        .iter()
+        .map(Ch1EventEnvelope::event_name)
+        .collect();
+    assert_eq!(
+        ready_disc_names,
+        vec![
+            "UpdateSteamVRStateEvent",
+            "DisconnectFromPeerDeviceRequest",
+            "UpdateDeviceStateEvent",
+        ]
+    );
+    assert!(matches!(
+        &ready_disc_envs[0],
+        Ch1EventEnvelope::Auth(AuthCh1Event::UpdateSteamVrState(ev))
+            if ev.steamvr_state == SteamVrState::Standby.as_i32()
+    ));
+    assert!(matches!(
+        &ready_disc_envs[2],
+        Ch1EventEnvelope::PreAuth(PreAuthCh1Event::UpdateDeviceState(ev))
+            if ev.state_type == PicoConnectState::Idle.as_i32()
+    ));
 }

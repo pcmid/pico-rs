@@ -19,9 +19,10 @@ use pico_protocol::frame::CHANNEL_DEFAULT_PICO_CONNECT;
 use pico_protocol::media::{compute_desktop_bitrate_kbps, split_video_frame_payload};
 use pico_protocol::messages::{
     ChangeDisplayStreamingParamRequest, ConnectionType, ControlTrack, DEFAULT_SESSION_NAME,
-    DisplayResolution, DisplayStreamingParam, SessionActionType, SessionParam,
-    SetDisplayResolutionRequest, SetStreamingSessionParamResponse, StartDisplayStreamingRequest,
-    StartSteamVrStreamingRequest, TrackDirection, TransportParam, VideoCodecKind, VideoTrack,
+    DisplayResolution, DisplayStreamingParam, LaunchSteamVrRequest, SessionActionType,
+    SessionParam, SetDisplayResolutionRequest, SetStreamingSessionParamResponse,
+    StartDisplayStreamingRequest, StartSteamVrStreamingRequest, TrackDirection, TransportParam,
+    VideoCodecKind, VideoTrack,
 };
 
 // =============================================================================
@@ -593,6 +594,12 @@ async fn m2b_p1_encoder_fps_60_to_90_reconfigure_and_vr_explicit_hevc_override_e
         };
         let agent = start_agent_runtime(cfg).await.unwrap();
         let mut hmd = MockHeadsetTcp::connect_and_authorize(agent.main_tcp_addr).await;
+        hmd.send_ch1(&Ch1EventEnvelope::Auth(AuthCh1Event::LaunchSteamVrRequest(
+            LaunchSteamVrRequest {
+                request_id: "vr-hevc-launch-1".to_owned(),
+            },
+        )))
+        .await;
         hmd.send_ch1(&Ch1EventEnvelope::Auth(
             AuthCh1Event::StartSteamVrStreamingRequest(StartSteamVrStreamingRequest {
                 request_id: "vr-hevc-1".to_owned(),
