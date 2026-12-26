@@ -5,6 +5,9 @@ use serde::{Deserialize, Serialize};
 
 use super::fs_and_discovery::resolve_manifest_library_path;
 
+/// 环境变量覆盖：显式指定写入 OpenXR manifest 的 `libopenxr_pico.so` 路径。
+/// 未设置或仅含空白字符时忽略覆盖，按默认探测顺序自动查找。
+pub const ENV_PICO_OPENXR_LIBRARY_PATH: &str = "PICO_OPENXR_LIBRARY_PATH";
 /// 环境变量覆盖：显式指定 SteamVR 的 OpenXR 清单路径（`steamxr_linux64.json`）。
 /// 设为空字符串 `""` 时禁用自动探测（便于无污染隔离测试）。
 pub const ENV_STEAMVR_OPENXR_MANIFEST: &str = "PICO_STEAMVR_OPENXR_MANIFEST";

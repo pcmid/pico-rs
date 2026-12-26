@@ -1,3 +1,4 @@
+use std::ffi::OsStr;
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -11,10 +12,63 @@ use super::fs_and_discovery::{
     restore_backup,
 };
 use super::types::{
-    ActiveRuntimeBackup, DefaultOpenXrValidator, OpenVrPathsManifest, OpenVrTakeoverState,
-    OpenXrRuntimeBody, OpenXrRuntimeManifest, OpenXrSwitchError, OpenXrSwitchValidator,
-    XrizerSource,
+    ActiveRuntimeBackup, DefaultOpenXrValidator, ENV_PICO_OPENXR_LIBRARY_PATH, OpenVrPathsManifest,
+    OpenVrTakeoverState, OpenXrRuntimeBody, OpenXrRuntimeManifest, OpenXrSwitchError,
+    OpenXrSwitchValidator, XrizerSource,
 };
+
+/// 未命中任何本地或标准系统路径时的最终回退 `libopenxr_pico.so` 路径。
+pub const DEFAULT_PICO_OPENXR_LIBRARY_PATH: &str = "/usr/lib/libopenxr_pico.so";
+
+/// 未设置 `PICO_OPENXR_LIBRARY_PATH` 且可执行文件同目录不存在 `libopenxr_pico.so` 时，
+/// 按顺序探测的标准系统动态库路径。
+pub const STANDARD_PICO_OPENXR_LIBRARY_PATHS: &[&str] = &[
+    DEFAULT_PICO_OPENXR_LIBRARY_PATH,
+    "/usr/lib/pico-rs/libopenxr_pico.so",
+    "/usr/local/lib/libopenxr_pico.so",
+];
+
+/// 按优先级解析 `libopenxr_pico.so` 路径（纯依赖注入版，便于隔离单元测试）：
+/// 1. 若 `override_env`（`PICO_OPENXR_LIBRARY_PATH`）非空白，直接使用该显式路径；
+/// 2. 否则先检查 `current_exe` 同目录下的 `libopenxr_pico.so`（`.is_file()`，保留本地 `target/release` 开发布局）；
+/// 3. 否则依次检查 `system_candidates`（标准系统库路径）中首个满足 `.is_file()` 的路径；
+/// 4. 均不存在时回退至 `/usr/lib/libopenxr_pico.so`。
+pub fn resolve_pico_openxr_library_path_with<P: AsRef<Path>>(
+    override_env: Option<&OsStr>,
+    current_exe: Option<&Path>,
+    system_candidates: &[P],
+) -> PathBuf {
+    if let Some(raw) = override_env {
+        let non_blank = match raw.to_str() {
+            Some(s) => {
+                let trimmed = s.trim();
+                (!trimmed.is_empty()).then(|| PathBuf::from(trimmed))
+            }
+            None => (!raw.is_empty()).then(|| PathBuf::from(raw)),
+        };
+        if let Some(explicit) = non_blank {
+            return explicit;
+        }
+    }
+
+    if let Some(sibling) = current_exe
+        .and_then(Path::parent)
+        .map(|dir| dir.join("libopenxr_pico.so"))
+        && sibling.is_file()
+    {
+        return sibling;
+    }
+
+    if let Some(found) = system_candidates
+        .iter()
+        .map(AsRef::as_ref)
+        .find(|path| path.is_file())
+    {
+        return found.to_path_buf();
+    }
+
+    PathBuf::from(DEFAULT_PICO_OPENXR_LIBRARY_PATH)
+}
 
 /// 负责切换 OpenXR `active_runtime.json` 与可选 OpenVR `openvrpaths.vrpath`（`xrizer` 自动接管），
 /// 并在写入或校验失败时自动事务回滚原文件/软链。
@@ -92,14 +146,11 @@ impl OpenXrRuntimeSwitcher {
             .join("pico-rs")
             .join("openxr_pico_manifest.json");
         let openvr_paths_file = config_root.join("openvr").join("openvrpaths.vrpath");
-        let pico_library_path = std::env::var_os("PICO_OPENXR_LIBRARY_PATH")
-            .map(PathBuf::from)
-            .unwrap_or_else(|| {
-                std::env::current_exe()
-                    .ok()
-                    .and_then(|exe| exe.parent().map(|d| d.join("libopenxr_pico.so")))
-                    .unwrap_or_else(|| PathBuf::from("/usr/lib/libopenxr_pico.so"))
-            });
+        let pico_library_path = resolve_pico_openxr_library_path_with(
+            std::env::var_os(ENV_PICO_OPENXR_LIBRARY_PATH).as_deref(),
+            std::env::current_exe().ok().as_deref(),
+            STANDARD_PICO_OPENXR_LIBRARY_PATHS,
+        );
 
         Self::new(active_runtime_path, pico_manifest_path, pico_library_path)
             .with_steamvr_manifest(detect_steamvr_openxr_manifest())
@@ -479,5 +530,172 @@ impl OpenXrRuntimeSwitcher {
         }
 
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::ffi::OsStr;
+    use std::fs;
+    use std::os::unix::fs as unix_fs;
+    use std::path::{Path, PathBuf};
+
+    use super::{
+        DEFAULT_PICO_OPENXR_LIBRARY_PATH, STANDARD_PICO_OPENXR_LIBRARY_PATHS,
+        resolve_pico_openxr_library_path_with,
+    };
+
+    #[test]
+    fn standard_openxr_library_paths_match_expected_order() {
+        assert_eq!(
+            DEFAULT_PICO_OPENXR_LIBRARY_PATH,
+            "/usr/lib/libopenxr_pico.so"
+        );
+        assert_eq!(
+            STANDARD_PICO_OPENXR_LIBRARY_PATHS,
+            &[
+                "/usr/lib/libopenxr_pico.so",
+                "/usr/lib/pico-rs/libopenxr_pico.so",
+                "/usr/local/lib/libopenxr_pico.so",
+            ]
+        );
+    }
+
+    #[test]
+    fn resolve_pico_openxr_library_path_honors_override_and_filters_blank_env() {
+        let tmp = tempfile::tempdir().unwrap();
+        let exe_dir = tmp.path().join("target/release");
+        let sys_dir = tmp.path().join("usr/lib");
+        fs::create_dir_all(&exe_dir).unwrap();
+        fs::create_dir_all(&sys_dir).unwrap();
+
+        let exe_path = exe_dir.join("pico-agent");
+        let sibling_so = exe_dir.join("libopenxr_pico.so");
+        let sys_so = sys_dir.join("libopenxr_pico.so");
+        fs::write(&sibling_so, b"ELF-sibling").unwrap();
+        fs::write(&sys_so, b"ELF-sys").unwrap();
+
+        let system_candidates = vec![sys_so];
+
+        // 1) 非空白环境变量最高优先（即便目标文件尚未存在也不静默回退）
+        let explicit = tmp.path().join("custom/libopenxr_pico.so");
+        assert_eq!(
+            resolve_pico_openxr_library_path_with(
+                Some(explicit.as_os_str()),
+                Some(&exe_path),
+                &system_candidates,
+            ),
+            explicit
+        );
+
+        // 2) 带前后空白的非空白环境变量自动去除首尾空白
+        let padded = format!("  {} \t\n", explicit.display());
+        assert_eq!(
+            resolve_pico_openxr_library_path_with(
+                Some(OsStr::new(&padded)),
+                Some(&exe_path),
+                &system_candidates,
+            ),
+            explicit
+        );
+
+        // 3) 空字符串与纯空白字符串均被过滤，回落至同目录探测
+        for blank in ["", " ", "\t\r\n  "] {
+            assert_eq!(
+                resolve_pico_openxr_library_path_with(
+                    Some(OsStr::new(blank)),
+                    Some(&exe_path),
+                    &system_candidates,
+                ),
+                sibling_so
+            );
+        }
+    }
+
+    #[test]
+    fn resolve_pico_openxr_library_path_probes_sibling_then_system_paths_then_fallback() {
+        let tmp = tempfile::tempdir().unwrap();
+        let exe_dir = tmp.path().join("usr/bin");
+        let sys_usr_lib = tmp.path().join("usr/lib");
+        let sys_pico_lib = tmp.path().join("usr/lib/pico-rs");
+        let sys_local_lib = tmp.path().join("usr/local/lib");
+        fs::create_dir_all(&exe_dir).unwrap();
+        fs::create_dir_all(&sys_usr_lib).unwrap();
+        fs::create_dir_all(&sys_pico_lib).unwrap();
+        fs::create_dir_all(&sys_local_lib).unwrap();
+
+        let exe_path = exe_dir.join("pico-agent");
+        let sibling_so = exe_dir.join("libopenxr_pico.so");
+        let cand_usr_lib = sys_usr_lib.join("libopenxr_pico.so");
+        let cand_pico_lib = sys_pico_lib.join("libopenxr_pico.so");
+        let cand_local_lib = sys_local_lib.join("libopenxr_pico.so");
+        let system_candidates = vec![
+            cand_usr_lib.clone(),
+            cand_pico_lib.clone(),
+            cand_local_lib.clone(),
+        ];
+
+        // 1) 同目录与全部系统路径都存在时，保留本地 target/release 优先行为
+        fs::write(&sibling_so, b"ELF-sibling").unwrap();
+        fs::write(&cand_usr_lib, b"ELF-usr").unwrap();
+        fs::write(&cand_pico_lib, b"ELF-pico").unwrap();
+        fs::write(&cand_local_lib, b"ELF-local").unwrap();
+        assert_eq!(
+            resolve_pico_openxr_library_path_with(None, Some(&exe_path), &system_candidates),
+            sibling_so
+        );
+
+        // 2) 同目录为软链指向真实文件时同样命中
+        let real_target = tmp.path().join("real_libopenxr_pico.so");
+        fs::write(&real_target, b"ELF-real").unwrap();
+        fs::remove_file(&sibling_so).unwrap();
+        unix_fs::symlink(&real_target, &sibling_so).unwrap();
+        assert_eq!(
+            resolve_pico_openxr_library_path_with(None, Some(&exe_path), &system_candidates),
+            sibling_so
+        );
+
+        // 3) 同目录为目录（非文件）或悬空软链时跳过，命中首个系统路径 /usr/lib/libopenxr_pico.so
+        fs::remove_file(&sibling_so).unwrap();
+        unix_fs::symlink(tmp.path().join("missing.so"), &sibling_so).unwrap();
+        assert_eq!(
+            resolve_pico_openxr_library_path_with(None, Some(&exe_path), &system_candidates),
+            cand_usr_lib
+        );
+
+        fs::remove_file(&sibling_so).unwrap();
+        fs::create_dir(&sibling_so).unwrap();
+        assert_eq!(
+            resolve_pico_openxr_library_path_with(None, Some(&exe_path), &system_candidates),
+            cand_usr_lib
+        );
+        fs::remove_dir(&sibling_so).unwrap();
+
+        // 4) 第一个系统路径为目录或缺失时，按顺序命中第二个 (/usr/lib/pico-rs/libopenxr_pico.so)
+        fs::remove_file(&cand_usr_lib).unwrap();
+        fs::create_dir(&cand_usr_lib).unwrap();
+        assert_eq!(
+            resolve_pico_openxr_library_path_with(None, Some(&exe_path), &system_candidates),
+            cand_pico_lib
+        );
+        fs::remove_dir(&cand_usr_lib).unwrap();
+
+        // 5) 前两个系统路径缺失时，命中第三个 (/usr/local/lib/libopenxr_pico.so)
+        fs::remove_file(&cand_pico_lib).unwrap();
+        assert_eq!(
+            resolve_pico_openxr_library_path_with(None, Some(&exe_path), &system_candidates),
+            cand_local_lib
+        );
+
+        // 6) 全部候选均不存在（包括 current_exe 不可用）时，最终回退 /usr/lib/libopenxr_pico.so
+        fs::remove_file(&cand_local_lib).unwrap();
+        assert_eq!(
+            resolve_pico_openxr_library_path_with(None, Some(&exe_path), &system_candidates),
+            PathBuf::from(DEFAULT_PICO_OPENXR_LIBRARY_PATH)
+        );
+        assert_eq!(
+            resolve_pico_openxr_library_path_with(None, None, &system_candidates),
+            Path::new("/usr/lib/libopenxr_pico.so")
+        );
     }
 }

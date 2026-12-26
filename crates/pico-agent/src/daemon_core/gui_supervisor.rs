@@ -1,7 +1,52 @@
-use std::path::PathBuf;
+use std::ffi::{CString, OsStr};
+use std::fs;
+use std::os::unix::ffi::OsStrExt;
+use std::path::{Path, PathBuf};
 use std::process::Stdio;
 
 use tokio::process::{Child, Command};
+
+fn is_executable_file(path: &Path) -> bool {
+    let Ok(meta) = fs::metadata(path) else {
+        return false;
+    };
+    if !meta.is_file() {
+        return false;
+    }
+    let Ok(c_path) = CString::new(path.as_os_str().as_bytes()) else {
+        return false;
+    };
+    // SAFETY: `c_path` 为以 NUL 结尾的合法路径字符串，`libc::access` 为只读权限探测。
+    unsafe { libc::access(c_path.as_ptr(), libc::X_OK) == 0 }
+}
+
+/// 按优先级解析要拉起的 `pico-gui` 可执行文件路径（对齐 `agent_launcher.rs` 探测逻辑）：
+/// 1. 优先检查 `current_exe` 同目录下的 `pico-gui` 是否存在且为可执行普通文件；
+/// 2. 否则按 `$PATH` 顺序查找首个可执行的 `pico-gui`；
+/// 3. 均未命中时回退为 `"pico-gui"`（交由启动时系统 `PATH` 查找）。
+pub fn resolve_gui_binary_with(current_exe: Option<&Path>, path_env: Option<&OsStr>) -> PathBuf {
+    if let Some(sibling) = current_exe
+        .and_then(Path::parent)
+        .map(|d| d.join("pico-gui"))
+        && is_executable_file(&sibling)
+    {
+        return sibling;
+    }
+
+    if let Some(path_var) = path_env {
+        for dir in std::env::split_paths(path_var) {
+            if dir.as_os_str().is_empty() {
+                continue;
+            }
+            let candidate = dir.join("pico-gui");
+            if is_executable_file(&candidate) {
+                return candidate;
+            }
+        }
+    }
+
+    PathBuf::from("pico-gui")
+}
 
 #[derive(Clone, Debug)]
 pub struct GuiLaunchSpec {
@@ -11,9 +56,9 @@ pub struct GuiLaunchSpec {
 }
 
 impl GuiLaunchSpec {
-    /// 构造指向同目录 `pico-gui` 且显式透传 `PICO_RS_RUNTIME_DIR` 的生产启动配置，
-    /// 确保无论 `pico-agent` 通过 `XDG_RUNTIME_DIR`、`PICO_RS_RUNTIME_DIR` 还是隔离目录启动，
-    /// 被拉起的 `pico-gui` 都能精确连接到同一个 `gui.sock` 与 `gui.lock`。
+    /// 构造默认 `pico-gui` 定位（同目录优先、不存在时回退 `PATH`）且显式透传 `PICO_RS_RUNTIME_DIR`
+    /// 的生产启动配置，确保无论 `pico-agent` 通过 `XDG_RUNTIME_DIR`、`PICO_RS_RUNTIME_DIR`
+    /// 还是隔离目录启动，被拉起的 `pico-gui` 都能精确连接到同一个 `gui.sock` 与 `gui.lock`。
     pub fn for_runtime_paths(paths: &pico_ipc::runtime_dir::RuntimePaths) -> Self {
         let mut spec = Self::default();
         spec.env.push((
@@ -26,10 +71,10 @@ impl GuiLaunchSpec {
 
 impl Default for GuiLaunchSpec {
     fn default() -> Self {
-        let default_bin = std::env::current_exe()
-            .ok()
-            .and_then(|exe| exe.parent().map(|d| d.join("pico-gui")))
-            .unwrap_or_else(|| PathBuf::from("pico-gui"));
+        let default_bin = resolve_gui_binary_with(
+            std::env::current_exe().ok().as_deref(),
+            std::env::var_os("PATH").as_deref(),
+        );
         Self {
             program: default_bin,
             args: Vec::new(),
@@ -149,5 +194,107 @@ impl GuiSupervisor {
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::ffi::OsString;
+    use std::fs;
+    use std::os::unix::fs::{self as unix_fs, PermissionsExt};
+    use std::path::{Path, PathBuf};
+
+    use super::resolve_gui_binary_with;
+
+    fn write_script(path: &Path, mode: u32) {
+        fs::write(path, "#!/bin/sh\nexit 0\n").unwrap();
+        fs::set_permissions(path, fs::Permissions::from_mode(mode)).unwrap();
+    }
+
+    #[test]
+    fn resolve_gui_binary_prefers_executable_sibling_then_path_then_bare_name() {
+        let tmp = tempfile::tempdir().unwrap();
+        let sibling_dir = tmp.path().join("sibling");
+        let path_dir_1 = tmp.path().join("path1");
+        let path_dir_2 = tmp.path().join("path2");
+        let path_dir_dir_entry = tmp.path().join("path_dir_entry");
+        fs::create_dir_all(&sibling_dir).unwrap();
+        fs::create_dir_all(&path_dir_1).unwrap();
+        fs::create_dir_all(&path_dir_2).unwrap();
+        fs::create_dir_all(&path_dir_dir_entry).unwrap();
+
+        let agent_exe = sibling_dir.join("pico-agent");
+        let sibling_gui = sibling_dir.join("pico-gui");
+        let path_gui_nonexec = path_dir_1.join("pico-gui");
+        let path_gui_exec = path_dir_2.join("pico-gui");
+        let path_gui_dir = path_dir_dir_entry.join("pico-gui");
+
+        write_script(&agent_exe, 0o755);
+        write_script(&sibling_gui, 0o755);
+        write_script(&path_gui_nonexec, 0o644);
+        write_script(&path_gui_exec, 0o755);
+        fs::create_dir(&path_gui_dir).unwrap();
+
+        let mut raw_path = OsString::from(":");
+        raw_path
+            .push(std::env::join_paths([&path_dir_dir_entry, &path_dir_1, &path_dir_2]).unwrap());
+
+        // 1) 同目录存在可执行 pico-gui 时优先命中同目录
+        assert_eq!(
+            resolve_gui_binary_with(Some(&agent_exe), Some(raw_path.as_os_str())),
+            sibling_gui
+        );
+
+        // 2) 同目录 pico-gui 为指向可执行文件的软链时同样命中
+        let real_gui = tmp.path().join("real-pico-gui");
+        write_script(&real_gui, 0o755);
+        fs::remove_file(&sibling_gui).unwrap();
+        unix_fs::symlink(&real_gui, &sibling_gui).unwrap();
+        assert_eq!(
+            resolve_gui_binary_with(Some(&agent_exe), Some(raw_path.as_os_str())),
+            sibling_gui
+        );
+
+        // 3) 同目录 pico-gui 不可执行（0o644）时跳过，回退 PATH 并跳过空项/目录/无权限项命中可执行项
+        fs::remove_file(&sibling_gui).unwrap();
+        write_script(&sibling_gui, 0o644);
+        assert_eq!(
+            resolve_gui_binary_with(Some(&agent_exe), Some(raw_path.as_os_str())),
+            path_gui_exec
+        );
+
+        // 4) 同目录 pico-gui 为目录或不存在时，回退 PATH 中的可执行 pico-gui
+        fs::remove_file(&sibling_gui).unwrap();
+        fs::create_dir(&sibling_gui).unwrap();
+        assert_eq!(
+            resolve_gui_binary_with(Some(&agent_exe), Some(raw_path.as_os_str())),
+            path_gui_exec
+        );
+        fs::remove_dir(&sibling_gui).unwrap();
+        assert_eq!(
+            resolve_gui_binary_with(Some(&agent_exe), Some(raw_path.as_os_str())),
+            path_gui_exec
+        );
+
+        // 5) current_exe 不可用时仍会探测 PATH
+        assert_eq!(
+            resolve_gui_binary_with(None, Some(raw_path.as_os_str())),
+            path_gui_exec
+        );
+
+        // 6) 同目录与 PATH 均无可执行的 pico-gui 时，回退为裸名 "pico-gui"
+        let nonexec_only_path = std::env::join_paths([&path_dir_dir_entry, &path_dir_1]).unwrap();
+        assert_eq!(
+            resolve_gui_binary_with(Some(&agent_exe), Some(nonexec_only_path.as_os_str())),
+            PathBuf::from("pico-gui")
+        );
+        assert_eq!(
+            resolve_gui_binary_with(Some(&agent_exe), None),
+            PathBuf::from("pico-gui")
+        );
+        assert_eq!(
+            resolve_gui_binary_with(None, None),
+            PathBuf::from("pico-gui")
+        );
     }
 }

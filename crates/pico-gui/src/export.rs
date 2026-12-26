@@ -180,15 +180,35 @@ fn write_export_file(dir: &Path, filename: &str, content: &str) -> Result<PathBu
     Ok(target)
 }
 
-/// Locate the repository's local `docs/` directory for the Help Center card.
+/// Standard system documentation directories probed after `$PWD/docs` and executable ancestors.
+pub const STANDARD_LOCAL_DOCS_DIRS: &[&str] =
+    &["/usr/share/doc/pico-rs", "/usr/share/doc/pico-rs-git"];
+
+/// Locate the local documentation directory for the Help Center card:
+/// 1. `$PWD/docs`
+/// 2. Up to 5 ancestor directories of the current executable containing `docs/`
+/// 3. Standard system documentation directories (`/usr/share/doc/pico-rs`, `/usr/share/doc/pico-rs-git`)
 pub fn resolve_local_docs_dir() -> Option<PathBuf> {
-    if let Ok(cwd) = std::env::current_dir() {
-        let candidate = cwd.join("docs");
+    resolve_local_docs_dir_with(
+        std::env::current_dir().ok().as_deref(),
+        std::env::current_exe().ok().as_deref(),
+        STANDARD_LOCAL_DOCS_DIRS,
+    )
+}
+
+/// Pure dependency-injected version of [`resolve_local_docs_dir`] for deterministic isolated tests.
+pub fn resolve_local_docs_dir_with<P: AsRef<Path>>(
+    cwd: Option<&Path>,
+    current_exe: Option<&Path>,
+    system_candidates: &[P],
+) -> Option<PathBuf> {
+    if let Some(dir) = cwd {
+        let candidate = dir.join("docs");
         if candidate.is_dir() {
             return Some(candidate);
         }
     }
-    if let Ok(exe) = std::env::current_exe() {
+    if let Some(exe) = current_exe {
         for ancestor in exe.ancestors().skip(1).take(5) {
             let candidate = ancestor.join("docs");
             if candidate.is_dir() {
@@ -196,5 +216,106 @@ pub fn resolve_local_docs_dir() -> Option<PathBuf> {
             }
         }
     }
-    None
+    system_candidates
+        .iter()
+        .map(AsRef::as_ref)
+        .find(|dir| dir.is_dir())
+        .map(Path::to_path_buf)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::fs;
+    use std::os::unix::fs as unix_fs;
+
+    use super::{STANDARD_LOCAL_DOCS_DIRS, resolve_local_docs_dir_with};
+
+    #[test]
+    fn standard_local_docs_dirs_match_expected_order() {
+        assert_eq!(
+            STANDARD_LOCAL_DOCS_DIRS,
+            &["/usr/share/doc/pico-rs", "/usr/share/doc/pico-rs-git"]
+        );
+    }
+
+    #[test]
+    fn resolve_local_docs_dir_probes_cwd_ancestors_then_standard_system_dirs() {
+        let tmp = tempfile::tempdir().unwrap();
+        let cwd_root = tmp.path().join("cwd");
+        let cwd_docs = cwd_root.join("docs");
+        let repo_root = tmp.path().join("repo");
+        let repo_docs = repo_root.join("docs");
+        let exe_path = repo_root.join("target/release/pico-gui");
+        let sys_docs_primary = tmp.path().join("usr/share/doc/pico-rs");
+        let sys_docs_git = tmp.path().join("usr/share/doc/pico-rs-git");
+
+        fs::create_dir_all(&cwd_docs).unwrap();
+        fs::create_dir_all(&repo_docs).unwrap();
+        fs::create_dir_all(exe_path.parent().unwrap()).unwrap();
+        fs::create_dir_all(&sys_docs_primary).unwrap();
+        fs::create_dir_all(&sys_docs_git).unwrap();
+
+        let system_candidates = vec![sys_docs_primary.clone(), sys_docs_git.clone()];
+
+        // 1) $PWD/docs 最高优先
+        assert_eq!(
+            resolve_local_docs_dir_with(Some(&cwd_root), Some(&exe_path), &system_candidates),
+            Some(cwd_docs.clone())
+        );
+
+        // 2) $PWD/docs 不是目录（普通文件）或缺失时，回落至 exe 祖先目录 docs/
+        fs::remove_dir(&cwd_docs).unwrap();
+        fs::write(&cwd_docs, b"not-a-dir").unwrap();
+        assert_eq!(
+            resolve_local_docs_dir_with(Some(&cwd_root), Some(&exe_path), &system_candidates),
+            Some(repo_docs.clone())
+        );
+        fs::remove_file(&cwd_docs).unwrap();
+
+        // 3) exe 祖先目录 docs/ 不存在时，按顺序命中标准系统文档目录 (/usr/share/doc/pico-rs)
+        fs::remove_dir(&repo_docs).unwrap();
+        assert_eq!(
+            resolve_local_docs_dir_with(Some(&cwd_root), Some(&exe_path), &system_candidates),
+            Some(sys_docs_primary.clone())
+        );
+
+        // 4) 首个系统目录不是目录（普通文件）或缺失时，回落至 /usr/share/doc/pico-rs-git
+        fs::remove_dir(&sys_docs_primary).unwrap();
+        fs::write(&sys_docs_primary, b"not-a-dir").unwrap();
+        assert_eq!(
+            resolve_local_docs_dir_with(Some(&cwd_root), Some(&exe_path), &system_candidates),
+            Some(sys_docs_git.clone())
+        );
+        fs::remove_file(&sys_docs_primary).unwrap();
+
+        // 5) 系统文档目录为指向真实目录的软链时同样有效
+        let real_doc_dir = tmp.path().join("real-docs");
+        fs::create_dir_all(&real_doc_dir).unwrap();
+        unix_fs::symlink(&real_doc_dir, &sys_docs_primary).unwrap();
+        assert_eq!(
+            resolve_local_docs_dir_with(Some(&cwd_root), Some(&exe_path), &system_candidates),
+            Some(sys_docs_primary.clone())
+        );
+        fs::remove_file(&sys_docs_primary).unwrap();
+
+        // 6) exe 祖先层级超过 5 级时跳过祖先，继续命中系统文档目录
+        let deep_root = tmp.path().join("deep");
+        fs::create_dir_all(deep_root.join("docs")).unwrap();
+        let deep_exe = deep_root.join("a/b/c/d/e/pico-gui");
+        assert_eq!(
+            resolve_local_docs_dir_with(Some(&cwd_root), Some(&deep_exe), &system_candidates),
+            Some(sys_docs_git.clone())
+        );
+
+        // 7) 全部路径均不存在时返回 None
+        fs::remove_dir(&sys_docs_git).unwrap();
+        assert_eq!(
+            resolve_local_docs_dir_with(Some(&cwd_root), Some(&exe_path), &system_candidates),
+            None
+        );
+        assert_eq!(
+            resolve_local_docs_dir_with(None, None, &system_candidates),
+            None
+        );
+    }
 }

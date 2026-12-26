@@ -31,7 +31,7 @@ use pico_protocol::messages::{
 use tokio::sync::{mpsc, oneshot, watch};
 
 pub use self::config_store::HostConfigStore;
-pub use self::gui_supervisor::{GuiLaunchSpec, GuiSupervisor};
+pub use self::gui_supervisor::{GuiLaunchSpec, GuiSupervisor, resolve_gui_binary_with};
 pub use self::openxr_server::OpenXrRegistry;
 
 use crate::audio::{AudioBridge, PipeWireAudioBackend};

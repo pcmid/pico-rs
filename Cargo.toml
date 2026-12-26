@@ -12,7 +12,7 @@ members = [
 version = "0.2.0"
 edition = "2024"
 license = "MIT"
-repository = "https://git.shabi.id/id/pico-rs"
+repository = "https://github.com/pcmid/pico-rs"
 publish = false
 
 [workspace.dependencies]

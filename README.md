@@ -79,7 +79,7 @@
 ### 从源码构建
 
 ```bash
-git clone https://git.shabi.id/id/pico-rs.git
+git clone https://github.com/pcmid/pico-rs.git
 cd pico-rs
 cargo build --release --workspace
 ```
@@ -126,7 +126,7 @@ cargo test --workspace
 | `PICO_RS_STATE_DIR` | 覆盖容器直通状态目录（默认 `$XDG_STATE_HOME/pico-rs` 或 `~/.local/state/pico-rs`；设为空串可显式禁用） |
 | `PICO_RS_LOG_DIR` | 覆盖后台日志目录 |
 | `PICO_RS_AGENT_BIN` | 指定 `pico-gui` 启动后台时使用的 `pico-agent` 可执行文件路径 |
-| `PICO_OPENXR_LIBRARY_PATH` | 指定写入 OpenXR manifest 的 `libopenxr_pico.so` 绝对路径；未设置时默认取 `pico-agent` 可执行文件同目录下的 `libopenxr_pico.so`（仅在无法获取当前可执行文件路径时回退到 `/usr/lib/libopenxr_pico.so`；若二进制与动态库分目录存放，需显式设置此变量） |
+| `PICO_OPENXR_LIBRARY_PATH` | 指定写入 OpenXR manifest 的 `libopenxr_pico.so` 绝对路径；未设置或为空白时，依次按文件存在性检查 `pico-agent` 可执行文件同目录下的 `libopenxr_pico.so`、`/usr/lib/libopenxr_pico.so`、`/usr/lib/pico-rs/libopenxr_pico.so`、`/usr/local/lib/libopenxr_pico.so`，均不存在时回退到 `/usr/lib/libopenxr_pico.so`（若动态库安装在其他自定义路径，可显式设置此变量） |
 | `PICO_OPENXR_SOCKET` | 强制指定 `libopenxr_pico.so` 连接的 `openxr.sock` 路径 |
 | `PICO_XRIZER_PATH` | 覆盖 `xrizer` 探测目录（设为空串可禁用自动探测） |
 | `RUST_LOG` | 调整日志级别（例如 `info`、`debug`） |
