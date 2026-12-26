@@ -74,7 +74,7 @@ async fn e2e_desktop_abr_preserves_target_across_renegotiation_resize_and_partia
         Ok(Box::new(TestPatternFrameProvider::new()))
     }));
     cfg.virtual_display_provider = Some(Arc::new(InMemoryVirtualOutputProvider::new()));
-    cfg.gui_launch_spec = GuiLaunchSpec::default();
+    cfg.gui_launch_spec = GuiLaunchSpec::disabled();
     cfg.ch0_keepalive_interval = Duration::from_secs(60);
     cfg.swapchain_alloc_mode = SwapchainAllocMode::default();
     cfg.frame_consume_mode = FrameConsumeMode::Immediate;

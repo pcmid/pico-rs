@@ -12,6 +12,7 @@ use openxr_sys::{
     SessionCreateFlags, SessionCreateInfo, Space, SystemGetInfo, SystemId, Vector3f as XrVector3f,
     Version, ViewConfigurationType, pfn,
 };
+use pico_agent::daemon_core::GuiLaunchSpec;
 use pico_agent::openxr_ipc::{FrameConsumeMode, SwapchainAllocMode};
 use pico_agent::runtime::{AgentRuntimeConfig, RuntimeControlCommand, start_agent_runtime};
 use pico_ipc::runtime_dir::{ENV_RUNTIME_DIR, RuntimePaths};
@@ -220,6 +221,7 @@ async fn joint_real_openxr_cdylib_and_real_agent_full_frame_loop_profiles_extens
     cfg.enable_mdns_discovery = false;
     cfg.enable_ksni_tray = false;
     cfg.enable_host_input_capture = false;
+    cfg.gui_launch_spec = GuiLaunchSpec::disabled();
     cfg.swapchain_alloc_mode = SwapchainAllocMode::HeadlessGpuFd {
         slot_count: 3,
         has_sync_semaphore: true,

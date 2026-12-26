@@ -56,6 +56,16 @@ pub struct GuiLaunchSpec {
 }
 
 impl GuiLaunchSpec {
+    /// 构造显式禁用按需拉起 GUI 的配置（`program` 置空，`GuiSupervisor::ensure_launched`
+    /// 直接返回 `Ok(false)` 且绝不检索 `$PATH` 或派生任何子进程），供隔离测试使用。
+    pub fn disabled() -> Self {
+        Self {
+            program: PathBuf::new(),
+            args: Vec::new(),
+            env: Vec::new(),
+        }
+    }
+
     /// 构造默认 `pico-gui` 定位（同目录优先、不存在时回退 `PATH`）且显式透传 `PICO_RS_RUNTIME_DIR`
     /// 的生产启动配置，确保无论 `pico-agent` 通过 `XDG_RUNTIME_DIR`、`PICO_RS_RUNTIME_DIR`
     /// 还是隔离目录启动，被拉起的 `pico-gui` 都能精确连接到同一个 `gui.sock` 与 `gui.lock`。
@@ -146,9 +156,9 @@ impl GuiSupervisor {
         self.child = Some(child);
     }
 
-    /// 单实例按需拉起：若子进程仍在运行则返回 `Ok(false)` 绝不重复拉起；否则拉起并持有 `Child`。
+    /// 单实例按需拉起：若已禁用或子进程仍在运行则返回 `Ok(false)` 绝不重复拉起；否则拉起并持有 `Child`。
     pub fn ensure_launched(&mut self) -> Result<bool, std::io::Error> {
-        if self.is_running() {
+        if self.launch_spec.program.as_os_str().is_empty() || self.is_running() {
             return Ok(false);
         }
         let mut cmd = Command::new(&self.launch_spec.program);
@@ -204,7 +214,16 @@ mod tests {
     use std::os::unix::fs::{self as unix_fs, PermissionsExt};
     use std::path::{Path, PathBuf};
 
-    use super::resolve_gui_binary_with;
+    use super::{GuiLaunchSpec, GuiSupervisor, resolve_gui_binary_with};
+
+    #[test]
+    fn disabled_launch_spec_never_spawns_or_increments_launch_count() {
+        let mut supervisor = GuiSupervisor::with_launch_spec(GuiLaunchSpec::disabled());
+        assert!(!supervisor.ensure_launched().unwrap());
+        assert_eq!(supervisor.launch_count(), 0);
+        assert_eq!(supervisor.child_pid(), None);
+        assert!(!supervisor.is_running());
+    }
 
     fn write_script(path: &Path, mode: u32) {
         fs::write(path, "#!/bin/sh\nexit 0\n").unwrap();

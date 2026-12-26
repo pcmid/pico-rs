@@ -334,7 +334,7 @@ pub(crate) fn base_isolated_config(tmp: &tempfile::TempDir, name: &str) -> Agent
     cfg.enable_ksni_tray = false;
     cfg.enable_host_input_capture = false;
     cfg.enable_auto_virtual_display_probe = false;
-    cfg.gui_launch_spec = GuiLaunchSpec::default();
+    cfg.gui_launch_spec = GuiLaunchSpec::disabled();
     cfg.ch0_keepalive_interval = Duration::from_secs(60);
     cfg.swapchain_alloc_mode = SwapchainAllocMode::MetadataOnly { slot_count: 2 };
     cfg.frame_consume_mode = FrameConsumeMode::Immediate;

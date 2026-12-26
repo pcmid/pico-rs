@@ -23,6 +23,7 @@ use pico_agent::capabilities::probe_host_capabilities;
 use pico_agent::clipboard::{
     ClipboardSyncController, LocalClipboardOutcome, RemoteClipboardOutcome,
 };
+use pico_agent::daemon_core::GuiLaunchSpec;
 use pico_agent::media_gate::MediaSessionGate;
 use pico_agent::openxr_ipc::{FrameConsumeMode, SwapchainAllocMode};
 use pico_agent::runtime::{AgentRuntimeConfig, start_agent_runtime};
@@ -201,6 +202,7 @@ async fn joint_container_isolated_xdg_runtime_dir_falls_back_to_xdg_state_home_o
     cfg.enable_ksni_tray = false;
     cfg.enable_auto_virtual_display_probe = false;
     cfg.enable_host_input_capture = false;
+    cfg.gui_launch_spec = GuiLaunchSpec::disabled();
     cfg.host_capabilities_override = Some(pico_ipc::control::HostCapabilities::default());
     cfg.swapchain_alloc_mode = SwapchainAllocMode::MetadataOnly { slot_count: 1 };
     cfg.frame_consume_mode = FrameConsumeMode::Deferred;

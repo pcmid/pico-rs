@@ -6,6 +6,7 @@ use bytes::BytesMut;
 use ksni::{MenuItem, Tray};
 use pico_agent::audio::{AudioError, AudioIoBackend};
 use pico_agent::connection_slot::VirtualDisplayCleanup;
+use pico_agent::daemon_core::GuiLaunchSpec;
 use pico_agent::gui_ipc::{read_control_frame, write_control_frame};
 use pico_agent::runtime::AgentRuntimeConfig;
 use pico_agent::tray::{PicoAgentKsniTray, TrayBackend, TrayMenuSnapshot};
@@ -277,6 +278,7 @@ pub(crate) fn test_runtime_config(tmp: &tempfile::TempDir) -> AgentRuntimeConfig
     cfg.enable_mdns_discovery = false;
     cfg.enable_ksni_tray = false;
     cfg.enable_host_input_capture = false;
+    cfg.gui_launch_spec = GuiLaunchSpec::disabled();
     cfg.ch0_keepalive_interval = Duration::from_millis(80);
     cfg.shm_name = format!("pico-e2e-{}", std::process::id());
     cfg

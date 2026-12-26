@@ -274,6 +274,8 @@ fn friendly_headset_name_backfill_and_noop_discovery_revision_stability() {
 async fn periodic_discovery_broadcast_preserves_backfilled_name_without_bumping_revision() {
     let shm_writer = Arc::new(pico_ipc::shm::TrackingShmWriter::create("pico-disc-keep").unwrap());
     let (mut core, _rx) = pico_agent::daemon_core::DaemonCore::new(shm_writer);
+    core.gui_supervisor
+        .set_launch_spec(pico_agent::daemon_core::GuiLaunchSpec::disabled());
     let peer_ip = std::net::IpAddr::V4(Ipv4Addr::LOCALHOST);
 
     core.handle_discovery_event(pico_agent::discovery::DiscoveryEvent::HeadsetDiscovered {

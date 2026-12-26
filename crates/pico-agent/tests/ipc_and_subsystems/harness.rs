@@ -1,6 +1,7 @@
 use std::fs;
 use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4};
 
+use pico_agent::daemon_core::GuiLaunchSpec;
 use pico_agent::runtime::AgentRuntimeConfig;
 use pico_ipc::runtime_dir::RuntimePaths;
 
@@ -26,6 +27,7 @@ pub(crate) fn test_runtime_config(tmp: &tempfile::TempDir) -> AgentRuntimeConfig
     cfg.enable_mdns_discovery = false;
     cfg.enable_ksni_tray = false;
     cfg.enable_host_input_capture = false;
+    cfg.gui_launch_spec = GuiLaunchSpec::disabled();
     cfg.shm_name = format!("pico-subsys-{}", std::process::id());
     cfg
 }

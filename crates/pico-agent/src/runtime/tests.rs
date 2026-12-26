@@ -173,6 +173,7 @@ async fn background_manual_dial_timeout_and_cancellation_do_not_stall_daemon_cor
     cfg.enable_ksni_tray = false;
     cfg.enable_auto_virtual_display_probe = false;
     cfg.enable_host_input_capture = false;
+    cfg.gui_launch_spec = crate::daemon_core::GuiLaunchSpec::disabled();
     cfg.host_capabilities_override = Some(HostCapabilities::default());
     cfg.audio_backend = Some(Box::new(NullTestAudioBackend));
     cfg.clipboard_backend = Some(Box::new(NullTestClipboardBackend));
